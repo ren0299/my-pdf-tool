@@ -5,6 +5,10 @@ import { translate, translateFormat, translateServerError, type Language } from 
 
 type Tool = "merge" | "replace" | "rotate" | "batch";
 type Template = { id: string; name: string; targetPages: string; sourcePages: string; sourceNames: string[] };
+type LocalWritable = { write(data: Blob): Promise<void>; close(): Promise<void>; abort?: () => Promise<void> };
+type LocalFileHandle = { name: string; getFile(): Promise<File>; createWritable(): Promise<LocalWritable>; queryPermission?: (options: { mode: "readwrite" }) => Promise<PermissionState>; requestPermission?: (options: { mode: "readwrite" }) => Promise<PermissionState> };
+type ReplaceBackup = { handle: LocalFileHandle; blob: Blob; name: string; timestamp: number };
+type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { description: string; accept: Record<string, string[]> }[]; multiple?: boolean }) => Promise<LocalFileHandle[]> };
 type DropProps = { title: string; hint: string; multiple?: boolean; files: File[]; onFiles: (files: File[]) => void };
 const LanguageContext = createContext<Language>("en");
 
@@ -168,6 +172,10 @@ export default function App() {
   const [tool, setTool] = useState<Tool>("merge");
   const [mergeFiles, setMergeFiles] = useState<File[]>([]);
   const [original, setOriginal] = useState<File[]>([]);
+  const [originalHandle, setOriginalHandle] = useState<LocalFileHandle | null>(null);
+  const [replaceBackups, setReplaceBackups] = useState<ReplaceBackup[]>([]);
+  const [resultBlob, setResultBlob] = useState<Blob | null>(null);
+  const [resultName, setResultName] = useState("modified.pdf");
   const [sources, setSources] = useState<File[]>([]);
   const [batchOriginals, setBatchOriginals] = useState<File[]>([]);
   const [batchSources, setBatchSources] = useState<File[]>([]);
@@ -192,15 +200,17 @@ export default function App() {
   const targetSelection = useMemo(() => pagesFromExpression(targetPages, targetPageCount), [targetPages, targetPageCount]);
   const sourceSelection = useMemo(() => pagesFromExpression(sourcePages, sourcePageCount), [sourcePages, sourcePageCount]);
 
-  const process = async (label: string, endpoint: string, form: FormData, fallback: string, preview = false) => {
+  const process = async (label: string, endpoint: string, form: FormData, fallback: string, delivery: "download" | "preview" | "result" = "download") => {
     setBusy(true); setError(""); setStatus(label);
     try {
       const response = await fetch(endpoint, { method: "POST", body: form });
       if (!response.ok) throw new Error(await getError(response, language));
       const blob = await response.blob();
-      if (preview) setReplacePreview(blob);
-      else saveDownload(blob, getDownloadName(response, fallback));
-      setStatus(translate(language, preview ? "替换预览已生成，可检查结果后再保存。" : "处理完成，输出文件已通过校验并开始下载。"));
+      const outputName = getDownloadName(response, fallback);
+      if (delivery === "preview") setReplacePreview(blob);
+      else if (delivery === "result") { setResultBlob(blob); setResultName(outputName); }
+      else saveDownload(blob, outputName);
+      setStatus(translate(language, delivery === "preview" ? "替换预览已生成，可检查结果后再保存。" : delivery === "result" ? "输出已就绪：选择替换原文件或另存为。" : "处理完成，输出文件已通过校验并开始下载。"));
     } catch (reason) {
       const message = reason instanceof Error ? translateServerError(language, reason.message) : translate(language, "处理失败，请检查文件和页码设置。");
       setError(message); setStatus(translate(language, "处理失败"));
@@ -223,8 +233,9 @@ export default function App() {
   };
 
   const runReplace = (preview: boolean) => {
+    setResultBlob(null);
     setReplacePreview(null);
-    void process(translate(language, preview ? "正在生成替换前后预览…" : "正在替换页面并校验输出…"), preview ? "/api/replace-preview" : "/api/replace", replaceForm(), "replaced.pdf", preview);
+    void process(translate(language, preview ? "正在生成替换前后预览…" : "正在替换页面并校验输出…"), preview ? "/api/replace-preview" : "/api/replace", replaceForm(), "replaced.pdf", preview ? "preview" : "result");
   };
 
   const runBatch = () => {
@@ -237,6 +248,7 @@ export default function App() {
   };
 
   const applyRotation = (pages: number[], degrees: number) => {
+    setResultBlob(null);
     setRotations((current) => {
       const next = { ...current };
       pages.forEach((page) => {
@@ -255,7 +267,83 @@ export default function App() {
     form.append("file", original[0]);
     const zeroBased = Object.fromEntries(Object.entries(rotations).map(([page, angle]) => [Number(page) - 1, angle]));
     form.append("rotations", JSON.stringify(zeroBased));
-    void process(translate(language, "正在旋转页面并校验输出…"), "/api/rotate", form, "rotated.pdf");
+    setResultBlob(null);
+    void process(translate(language, "正在旋转页面并校验输出…"), "/api/rotate", form, "rotated.pdf", "result");
+  };
+
+  const openOriginalWithHandle = async () => {
+    const pickerWindow = window as FilePickerWindow;
+    if (!pickerWindow.showOpenFilePicker) return;
+    try {
+      const [handle] = await pickerWindow.showOpenFilePicker({ types: [{ description: "PDF document", accept: { "application/pdf": [".pdf"] } }], multiple: false });
+      const file = await handle.getFile();
+      setOriginalHandle(handle);
+      setOriginal([file]);
+      setResultBlob(null); setReplacePreview(null); setError(""); setStatus("");
+      setRotations({}); setSelectedRotationPages([]);
+    } catch (reason) {
+      if (reason instanceof DOMException && reason.name === "AbortError") return;
+      setError(reason instanceof Error ? reason.message : translate(language, "无法打开所选文件。"));
+    }
+  };
+
+  const saveAsResult = () => {
+    if (!resultBlob) return;
+    saveDownload(resultBlob, resultName);
+    setStatus(translate(language, "已另存为新文件，原文件未修改。"));
+  };
+
+  const writeToHandle = async (handle: LocalFileHandle, blob: Blob) => {
+    let permission: PermissionState = "granted";
+    if (handle.queryPermission) permission = await handle.queryPermission({ mode: "readwrite" });
+    if (permission !== "granted" && handle.requestPermission) permission = await handle.requestPermission({ mode: "readwrite" });
+    if (permission !== "granted") throw new Error(translate(language, "没有原文件的写入权限。请重新打开文件并授予读写权限。"));
+    let writable: LocalWritable | null = null;
+    try {
+      // File System Access writes to a temporary backing store and commits atomically on close().
+      writable = await handle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+    } catch (reason) {
+      if (writable?.abort) await writable.abort().catch(() => undefined);
+      throw reason;
+    }
+  };
+
+  const replaceOriginal = async () => {
+    if (!originalHandle || !resultBlob) return;
+    setBusy(true); setError(""); setStatus(translate(language, "正在安全替换原文件…"));
+    try {
+      const previousFile = await originalHandle.getFile();
+      const backup: ReplaceBackup = { handle: originalHandle, blob: previousFile.slice(0, previousFile.size, previousFile.type), name: previousFile.name, timestamp: Date.now() };
+      await writeToHandle(originalHandle, resultBlob);
+      setReplaceBackups((history) => [...history, backup]);
+      setOriginal([new File([resultBlob], previousFile.name, { type: "application/pdf", lastModified: Date.now() })]);
+      setResultBlob(null); setReplacePreview(null); setRotations({}); setSelectedRotationPages([]);
+      setStatus(translateFormat(language, "已替换 {name}。可以撤销恢复原文件。", { name: previousFile.name }));
+    } catch (reason) {
+      const raw = reason instanceof Error ? reason.message : "";
+      const isPermissionOrLock = /permission|denied|locked|busy|access/i.test(raw) || (reason instanceof DOMException && ["NotAllowedError", "NoModificationAllowedError", "InvalidStateError"].includes(reason.name));
+      setError(raw ? `${translate(language, isPermissionOrLock ? "替换未完成：文件被锁定或写入权限被拒绝，原文件未更改。" : "替换未完成，原文件未更改。")} ${raw}` : translate(language, "替换未完成，原文件未更改。"));
+      setStatus(translate(language, "处理未完成"));
+    } finally { setBusy(false); }
+  };
+
+  const undoReplace = async () => {
+    const backup = replaceBackups.at(-1);
+    if (!backup) return;
+    setBusy(true); setError(""); setStatus(translate(language, "正在恢复替换前的文件…"));
+    try {
+      await writeToHandle(backup.handle, backup.blob);
+      setReplaceBackups((history) => history.slice(0, -1));
+      setOriginal([new File([backup.blob], backup.name, { type: "application/pdf", lastModified: Date.now() })]);
+      setResultBlob(null); setReplacePreview(null); setRotations({}); setSelectedRotationPages([]);
+      setStatus(translateFormat(language, "已恢复 {name} 的上一版本。", { name: backup.name }));
+    } catch (reason) {
+      const detail = reason instanceof Error ? reason.message : "";
+      setError(detail ? `${translate(language, "撤销失败，备份仍保留，可重试。")} ${detail}` : translate(language, "撤销失败，备份仍保留，可重试。"));
+      setStatus(translate(language, "处理未完成"));
+    } finally { setBusy(false); }
   };
 
   const reorderMergeFile = (from: number, to: number) => setMergeFiles((files) => {
@@ -274,7 +362,7 @@ export default function App() {
   };
 
   const loadTemplate = (template: Template) => {
-    setTargetPages(template.targetPages); setSourcePages(template.sourcePages); setStatus(translateFormat(language, "已载入“{name}”规则；请添加对应的来源 PDF。", { name: template.name })); setError("");
+    setResultBlob(null); setTargetPages(template.targetPages); setSourcePages(template.sourcePages); setStatus(translateFormat(language, "已载入“{name}”规则；请添加对应的来源 PDF。", { name: template.name })); setError("");
   };
 
   const navItems: { id: Tool; label: string }[] = [
@@ -292,7 +380,7 @@ export default function App() {
       </aside>
 
       <main className="main-shell">
-        <header className="topbar"><div className="breadcrumbs"><span>{translate(language, "PDF 工具")}</span><b>/</b><strong>{selectedTool.title}</strong></div><div className="topbar-actions"><button className="language-toggle" type="button" onClick={() => setLanguage(language === "en" ? "zh" : "en")} aria-label={translate(language, language === "en" ? "切换到中文" : "切换到英文")}>{language === "en" ? "中文" : "English"}</button><div className="local-badge"><span />{translate(language, "本地工作区")}</div></div></header>
+        <header className="topbar"><div className="breadcrumbs"><span>{translate(language, "PDF 工具")}</span><b>/</b><strong>{selectedTool.title}</strong></div><div className="topbar-actions"><button className="button button-outline button-small" type="button" disabled={!replaceBackups.length || busy} onClick={() => void undoReplace()} title={replaceBackups.length ? translate(language, "恢复最近一次替换") : translate(language, "暂无可撤销的替换")}>↶ {translate(language, "撤销替换")}</button><button className="language-toggle" type="button" onClick={() => setLanguage(language === "en" ? "zh" : "en")} aria-label={translate(language, language === "en" ? "切换到中文" : "切换到英文")}>{language === "en" ? "中文" : "English"}</button><div className="local-badge"><span />{translate(language, "本地工作区")}</div></div></header>
         <div className="work-area">
           <div className="page-heading"><div><div className="eyebrow">DOCUMENT WORKSPACE</div><h1>{selectedTool.title}</h1><p>{selectedTool.subtitle}</p></div><div className="heading-badge"><span className="heading-icon">{selectedTool.icon}</span><span>{translate(language, "无需上传到云端")}</span></div></div>
 
@@ -304,33 +392,38 @@ export default function App() {
 
           {tool === "replace" && <>
             <div className="two-column"><section className="panel"><div className="panel-heading"><div><h2>{translate(language, "文件来源")}</h2><p>{translate(language, "设置目标文档和替换页面")}</p></div><span className="step-number">01</span></div>
-              <DropZone title="目标 PDF" hint="选择要被修改的文档。" files={original} onFiles={(files) => { setOriginal(files.slice(0, 1)); setReplacePreview(null); }} />
+              <DropZone title="目标 PDF" hint="选择要被修改的文档。" files={original} onFiles={(files) => { setOriginal(files.slice(0, 1)); setOriginalHandle(null); setResultBlob(null); setReplacePreview(null); }} />
+              <button className="button button-outline button-small handle-picker" disabled={!(window as FilePickerWindow).showOpenFilePicker} title={translate(language, "直接替换需要浏览器支持文件访问，并通过此按钮打开目标 PDF。") } onClick={() => void openOriginalWithHandle()}>{translate(language, "打开原文件以启用替换")}</button>
+              <p className="helper-text handle-help">{!(window as FilePickerWindow).showOpenFilePicker ? translate(language, "此浏览器不支持直接替换；请使用另存为。") : originalHandle ? translateFormat(language, "已取得 {name} 的读写句柄。", { name: originalHandle.name }) : translate(language, "使用上方按钮打开目标 PDF，才能启用直接替换。")}</p>
               <div className="divider" />
-              <DropZone title="替换来源 PDF" hint="可按顺序添加多个 PDF，来源页码表达式会应用到每个文件。" multiple files={sources} onFiles={(files) => setSources((old) => [...old, ...files.filter((file) => !old.some((item) => sameFile(item, file)))])} />
-              <div className="form-grid"><label>{translate(language, "目标页码")} <input value={targetPages} onChange={(event) => setTargetPages(event.target.value)} placeholder={translate(language, "例如 2,5,8-10")} /></label><label>{translate(language, "来源页码")} <input value={sourcePages} onChange={(event) => setSourcePages(event.target.value)} placeholder={translate(language, "all 或 1,3,5-7")} /></label></div>
+              <DropZone title="替换来源 PDF" hint="可按顺序添加多个 PDF，来源页码表达式会应用到每个文件。" multiple files={sources} onFiles={(files) => { setResultBlob(null); setSources((old) => [...old, ...files.filter((file) => !old.some((item) => sameFile(item, file))) ]); }} />
+              <div className="form-grid"><label>{translate(language, "目标页码")} <input value={targetPages} onChange={(event) => { setResultBlob(null); setReplacePreview(null); setTargetPages(event.target.value); }} placeholder={translate(language, "例如 2,5,8-10")} /></label><label>{translate(language, "来源页码")} <input value={sourcePages} onChange={(event) => { setResultBlob(null); setReplacePreview(null); setSourcePages(event.target.value); }} placeholder={translate(language, "all 或 1,3,5-7")} /></label></div>
               <p className="helper-text">{translate(language, "目标页面会移除，来源页面按文件与页码顺序插入到最早目标页的位置。")}</p>
             </section><section className="panel settings-panel"><div className="panel-heading"><div><h2>{translate(language, "执行步骤")}</h2><p>{translate(language, "先检查预览，再导出文件")}</p></div><span className="step-number">02</span></div>
               <div className="step-card"><span className="step-check">1</span><div><strong>{translate(language, "选择目标页面")}</strong><p>{translate(language, "在下方缩略图中点选页面，或输入非连续页码。")}</p></div></div>
               <div className="step-card"><span className="step-check">2</span><div><strong>{translate(language, "选择来源页面")}</strong><p>{translate(language, "缩略图以第一个来源 PDF 为样本，页码规则应用于每个来源。")}</p></div></div>
               <div className="step-card"><span className="step-check">3</span><div><strong>{translate(language, "预览和导出")}</strong><p>{translate(language, "预览显示最早目标页替换前后的结果。")}</p></div></div>
-              <div className="settings-actions"><button className="button button-outline" disabled={busy || !original.length || !sources.length} onClick={() => runReplace(true)}>{translate(language, "预览替换效果")}</button><button className="button button-primary" disabled={busy || !original.length || !sources.length} onClick={() => runReplace(false)}>{translate(language, "替换并下载")} <span>→</span></button></div>
+              <div className="settings-actions"><button className="button button-outline" disabled={busy || !original.length || !sources.length} onClick={() => runReplace(true)}>{translate(language, "预览替换效果")}</button><button className="button button-primary" disabled={busy || !original.length || !sources.length} onClick={() => runReplace(false)}>{translate(language, "生成修改后的 PDF")} <span>→</span></button></div>
               <div className="template-inline"><strong>{translate(language, "快速套用模板")}</strong><button className="button-link" onClick={saveTemplate}>{translate(language, "＋ 保存当前规则")}</button>{templates.map((template) => <button key={template.id} className="template-row" onClick={() => loadTemplate(template)}><span>▧</span>{template.name}<small>{template.targetPages} ← {template.sourcePages}</small></button>)}</div>
             </section></div>
-            {(original[0] || sources[0]) && <section className="panel thumbnail-panel"><div className="panel-heading"><div><h2>{translate(language, "页面缩略图")}</h2><p>{translate(language, "点击选择目标页；选择会同步到页码输入框。")}</p></div><span className="count-pill">{translateFormat(language, "已选 {count} 页", { count: targetSelection.length })}</span></div><div className="thumb-section-label"><span>{translateFormat(language, "目标文档 · {name}", { name: original[0]?.name || translate(language, "尚未选择") })}</span>{original[0] && <button className="button-link" onClick={() => setTargetPages("all")}>{translate(language, "选择全部")}</button>}</div><PageGrid file={original[0] || null} selected={targetSelection} onToggle={(page) => { const next = new Set(targetSelection); next.has(page) ? next.delete(page) : next.add(page); setTargetPages(formatPages([...next])); }} onPageCount={setTargetPageCount} />
-              {!!sources[0] && <><div className="thumb-section-label source-thumb-label"><span>{translateFormat(language, "来源文档样本 · {name}", { name: sources[0].name })}</span><div><span className="muted">{translate(language, "所选页码规则应用于全部来源 PDF　")}</span><button className="button-link" onClick={() => setSourcePages("")}>{translate(language, "清除来源选择")}</button><button className="button-link" onClick={() => setSourcePages("all")}>{translate(language, "选择全部")}</button></div></div><PageGrid file={sources[0]} selected={sourceSelection} onToggle={(page) => { const next = new Set(sourceSelection); next.has(page) ? next.delete(page) : next.add(page); setSourcePages(formatPages([...next])); }} onPageCount={setSourcePageCount} />{sourcePages === "all" && <span className="muted source-all-note">{translate(language, "当前来源页码为 all，默认选择全部页面。点击缩略图可改为指定页。")}</span>}</>}
+            {(original[0] || sources[0]) && <section className="panel thumbnail-panel"><div className="panel-heading"><div><h2>{translate(language, "页面缩略图")}</h2><p>{translate(language, "点击选择目标页；选择会同步到页码输入框。")}</p></div><span className="count-pill">{translateFormat(language, "已选 {count} 页", { count: targetSelection.length })}</span></div><div className="thumb-section-label"><span>{translateFormat(language, "目标文档 · {name}", { name: original[0]?.name || translate(language, "尚未选择") })}</span>{original[0] && <button className="button-link" onClick={() => { setResultBlob(null); setTargetPages("all"); }}>{translate(language, "选择全部")}</button>}</div><PageGrid file={original[0] || null} selected={targetSelection} onToggle={(page) => { setResultBlob(null); const next = new Set(targetSelection); next.has(page) ? next.delete(page) : next.add(page); setTargetPages(formatPages([...next])); }} onPageCount={setTargetPageCount} />
+              {!!sources[0] && <><div className="thumb-section-label source-thumb-label"><span>{translateFormat(language, "来源文档样本 · {name}", { name: sources[0].name })}</span><div><span className="muted">{translate(language, "所选页码规则应用于全部来源 PDF　")}</span><button className="button-link" onClick={() => { setResultBlob(null); setSourcePages(""); }}>{translate(language, "清除来源选择")}</button><button className="button-link" onClick={() => { setResultBlob(null); setSourcePages("all"); }}>{translate(language, "选择全部")}</button></div></div><PageGrid file={sources[0]} selected={sourceSelection} onToggle={(page) => { setResultBlob(null); const next = new Set(sourceSelection); next.has(page) ? next.delete(page) : next.add(page); setSourcePages(formatPages([...next])); }} onPageCount={setSourcePageCount} />{sourcePages === "all" && <span className="muted source-all-note">{translate(language, "当前来源页码为 all，默认选择全部页面。点击缩略图可改为指定页。")}</span>}</>}
             </section>}
             {replacePreview && <section className="panel"><div className="panel-heading"><div><h2>{translate(language, "替换前后预览")}</h2><p>{translate(language, "查看目标页替换前后的页面效果。")}</p></div><button className="button button-outline button-small" onClick={() => saveDownload(replacePreview, "replacement-preview.pdf")}>{translate(language, "下载预览 PDF")}</button></div><div className="preview-grid"><PdfPreview file={original[0] || null} page={targetSelection[0] || 1} label="替换前 · 原页面" /><PdfPreview file={replacePreview} page={targetSelection[0] || 1} label="替换后 · 结果页面" /></div></section>}
           </>}
 
           {tool === "rotate" && <section className="panel rotation-workbench"><div className="panel-heading"><div><h2>{translate(language, "页面画布")}</h2><p>{translate(language, "单页独立操作，点击缩略图多选后可批量旋转。")}</p></div><span className="count-pill">{translateFormat(language, "已选 {selected} 页 · 待旋转 {pending} 页", { selected: selectedRotationPages.length, pending: Object.keys(rotations).length })}</span></div>
-            <DropZone title="选择要旋转的 PDF" hint="加载后可直接在页面卡片上操作。" files={original} onFiles={(files) => { setOriginal(files.slice(0, 1)); setSelectedRotationPages([]); setRotations({}); }} />
+            <DropZone title="选择要旋转的 PDF" hint="加载后可直接在页面卡片上操作。" files={original} onFiles={(files) => { setOriginal(files.slice(0, 1)); setOriginalHandle(null); setResultBlob(null); setSelectedRotationPages([]); setRotations({}); }} />
+            <button className="button button-outline button-small handle-picker" disabled={!(window as FilePickerWindow).showOpenFilePicker} title={translate(language, "直接替换需要浏览器支持文件访问，并通过此按钮打开目标 PDF。") } onClick={() => void openOriginalWithHandle()}>{translate(language, "打开原文件以启用替换")}</button>
+            <p className="helper-text handle-help">{!(window as FilePickerWindow).showOpenFilePicker ? translate(language, "此浏览器不支持直接替换；请使用另存为。") : originalHandle ? translateFormat(language, "已取得 {name} 的读写句柄。", { name: originalHandle.name }) : translate(language, "使用上方按钮打开目标 PDF，才能启用直接替换。")}</p>
             {original[0] && <><div className="rotation-toolbar"><div><strong>{translate(language, "旋转操作")}</strong><span className="muted">{translate(language, "点击页面卡片进行多选")}</span></div><div className="rotation-buttons"><button className="button button-outline" disabled={!selectedRotationPages.length} onClick={() => applyRotation(selectedRotationPages, -90)}>{translate(language, "↶ 选中页左转")}</button><button className="button button-outline" disabled={!selectedRotationPages.length} onClick={() => applyRotation(selectedRotationPages, 90)}>{translate(language, "选中页右转 ↷")}</button><button className="button button-soft" disabled={!rotationPageCount} onClick={() => applyRotation(Array.from({ length: rotationPageCount }, (_, i) => i + 1), 90)}>{translate(language, "全部右转 90°")}</button><button className="button button-soft" disabled={!Object.keys(rotations).length} onClick={() => { setRotations({}); setSelectedRotationPages([]); }}>{translate(language, "清除操作")}</button></div></div><div className="rotation-canvas"><PageGrid file={original[0]} selected={selectedRotationPages} onToggle={(page) => setSelectedRotationPages((pages) => pages.includes(page) ? pages.filter((item) => item !== page) : [...pages, page])} rotations={rotations} onRotate={(page, degrees) => applyRotation([page], degrees)} onPageCount={setRotationPageCount} /><p className="muted rotation-help">{translate(language, "每张卡片的 ↶ / ↷ 按钮只旋转该页；页角会显示待处理角度。可使用 Ctrl+滚轮缩放浏览器页面。")}</p></div><div className="panel-footer"><div className="footer-note"><span className="check-icon">✓</span>{translate(language, "页面方向将在 PDF 中应用并校验后另存为")}</div><button className="button button-primary" disabled={busy || !Object.keys(rotations).length} onClick={runRotation}>{translate(language, "另存为并校验")} <span>→</span></button></div></>}
           </section>}
 
           {tool === "batch" && <div className="two-column"><section className="panel"><div className="panel-heading"><div><h2>{translate(language, "批量输入文件")}</h2><p>{translate(language, "逐份处理；一份失败不会中断其他文件。")}</p></div><span className="step-number">01</span></div><DropZone title="原 PDF 文件" hint="添加多个目标 PDF。" multiple files={batchOriginals} onFiles={(files) => setBatchOriginals((old) => [...old, ...files.filter((file) => !old.some((item) => sameFile(item, file)))])} /><div className="divider" /><DropZone title="替换来源 PDF" hint="来源 PDF 按此处顺序依次拼接。" multiple files={batchSources} onFiles={(files) => setBatchSources((old) => [...old, ...files.filter((file) => !old.some((item) => sameFile(item, file)))])} /><div className="form-grid"><label>{translate(language, "目标页码")} <input value={batchTarget} onChange={(event) => setBatchTarget(event.target.value)} placeholder="2,5,8-10" /></label><label>{translate(language, "来源页码")} <input value={batchSourcePages} onChange={(event) => setBatchSourcePages(event.target.value)} placeholder="all" /></label></div><button className="button button-primary full-button" disabled={busy || !batchOriginals.length || !batchSources.length} onClick={runBatch}>{translate(language, "批量处理并下载 ZIP")} <span>→</span></button><p className="helper-text">{translate(language, "输出文件和 batch-results.json 会一起放进 ZIP；每个 PDF 在本机单独校验。")}</p></section>
             <section className="panel settings-panel"><div className="panel-heading"><div><h2>{translate(language, "规则模板")}</h2><p>{translate(language, "保存在当前浏览器，不包含 PDF 内容。")}</p></div><span className="step-number">02</span></div><div className="template-explainer"><span>▧</span><p>{translate(language, "模板记录目标页码、来源页码和来源文件名。下次选择相同来源文件后即可重复使用。")}</p></div><button className="button button-outline full-button" onClick={saveTemplate}>{translate(language, "＋ 保存替换规则")}</button><div className="template-list">{templates.length ? templates.map((template) => <div className="template-card" key={template.id}><button onClick={() => { setTargetPages(template.targetPages); setSourcePages(template.sourcePages); setBatchTarget(template.targetPages); setBatchSourcePages(template.sourcePages); setStatus(translateFormat(language, "模板“{name}”已载入，请重新选择来源文件。", { name: template.name })); }}><strong>{template.name}</strong><span>{translateFormat(language, "目标 {target} · 来源 {source}", { target: template.targetPages, source: template.sourcePages })}</span><small>{template.sourceNames.join("、")}</small></button><button className="icon-button remove-button" title={translate(language, "删除模板")} onClick={() => { const next = templates.filter((item) => item.id !== template.id); setTemplates(next); localStorage.setItem("pdf-workbench-templates", JSON.stringify(next)); }}>×</button></div>) : <div className="empty-template">{translate(language, "还没有保存的模板")}</div>}</div></section></div>}
 
-          {(busy || status || error) && <div className={`status-card ${error ? "status-error" : ""}`} role="status">{busy ? <span className="spinner" /> : <span className={error ? "error-mark" : "status-check"}>{error ? "!" : "✓"}</span>}<div><strong>{error ? translate(language, "处理未完成") : status || translate(language, "正在处理")}</strong>{error && <p>{error}</p>}</div>{busy && <div className="progress-track"><span /></div>}</div>}
+          {resultBlob && (tool === "replace" || tool === "rotate") && <div className="result-actions"><strong>{translate(language, "修改后的 PDF 已就绪")}</strong><div><button className="button button-outline" disabled={busy || !originalHandle} title={originalHandle ? "" : translate(language, "请先通过“打开原文件以启用替换”选择 PDF。")} onClick={() => void replaceOriginal()}>{translate(language, "替换原文件")}</button><button className="button button-primary" disabled={busy} onClick={saveAsResult}>{translate(language, "另存为")}</button></div></div>}
+          {(busy || status || error) && <div className={`status-card ${error ? "status-error" : ""}`} role="status">{busy ? <span className="spinner" /> : <span className={error ? "error-mark" : "status-check"}>{error ? "!" : "✓"}</span>}<div><strong>{error ? translate(language, "处理未完成") : status || translate(language, "正在处理")}</strong>{error && <p>{error}</p>}</div>{!busy && !error && replaceBackups.length > 0 && <button className="button button-outline button-small" onClick={() => void undoReplace()}>{translate(language, "撤销")}</button>}{busy && <div className="progress-track"><span /></div>}</div>}
           <footer className="app-footer"><span>{translate(language, "PDF 工作台 · 本地页面处理")}</span><span>{translate(language, "文件不会离开这台电脑")}</span></footer>
         </div>
       </main>

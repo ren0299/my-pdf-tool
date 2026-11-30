@@ -13,6 +13,7 @@ A local PDF page management app with a React/TypeScript interface and a Python p
 - **Batch replacement:** Apply one replacement rule to multiple target PDFs, validate each result, and download a ZIP with a processing manifest.
 - **Templates:** Save reusable page rules and source filenames in this browser. PDF contents are never stored in a template.
 - **Output validation:** Reopen generated PDFs and verify page count and page structure before download.
+- **Replace and Undo:** In supported browsers, open the target with the file picker to enable direct replacement. The original bytes are held in a session undo stack and can be restored after replacement. Save As remains available.
 - **Local processing:** The browser sends files only to the local service; no online PDF service is used.
 - **Bilingual interface:** English by default, with a persistent English / 简体中文 switch.
 
@@ -71,6 +72,7 @@ Templates are stored in this browser's local storage. They contain page rules an
 ## Limitations
 
 - Encrypted PDFs are not currently supported.
+- Direct replacement requires a browser with the File System Access API and a file opened through the app's “Open original” button. Undo backups are kept in memory for the current tab session.
 - The same source-page expression is applied to each source PDF in a replacement operation.
 - Batch output is a ZIP. Individual failures are listed in `batch-results.json`.
 - Processing progress is shown as an activity indicator; remaining time is not estimated.
