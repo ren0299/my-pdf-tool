@@ -1,0 +1,191 @@
+"""PDF assembly and output validation helpers for the desktop app."""
+
+from __future__ import annotations
+
+from io import BytesIO
+import os
+from pathlib import Path
+import tempfile
+from typing import Callable, Iterable
+
+try:
+    from pypdf import PdfReader, PdfWriter
+except ImportError:
+    PdfReader = PdfWriter = None
+
+
+ProgressCallback = Callable[[str, int], None]
+
+
+def _require_pypdf() -> None:
+    if PdfReader is None or PdfWriter is None:
+        raise RuntimeError("缺少 pypdf，请运行：python -m pip install pypdf")
+
+
+def open_pdf(path: str | Path):
+    _require_pypdf()
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到 PDF 文件：\n{path}")
+    reader = PdfReader(str(path), strict=True)
+    if reader.is_encrypted:
+        raise ValueError(f"暂不支持加密 PDF：\n{path}")
+    return reader
+
+
+def _copy_metadata(writer, reader) -> None:
+    if not reader.metadata:
+        return
+    metadata = {
+        str(key): str(value)
+        for key, value in reader.metadata.items()
+        if key and value is not None
+    }
+    if metadata:
+        writer.add_metadata(metadata)
+
+
+def _to_bytes(writer) -> bytes:
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def validate_pdf_bytes(data: bytes, expected_pages: int) -> None:
+    """Reopen generated PDF bytes and verify the structure and expected pages."""
+    _require_pypdf()
+    reader = PdfReader(BytesIO(data), strict=True)
+    if reader.is_encrypted:
+        raise ValueError("生成的 PDF 意外处于加密状态，未保存输出文件。")
+    actual_pages = len(reader.pages)
+    if actual_pages != expected_pages:
+        raise ValueError(
+            f"输出 PDF 页数校验失败：预期 {expected_pages} 页，实际为 {actual_pages} 页。"
+        )
+    for page_number, page in enumerate(reader.pages, start=1):
+        width = float(page.mediabox.width)
+        height = float(page.mediabox.height)
+        if width <= 0 or height <= 0:
+            raise ValueError(f"输出 PDF 第 {page_number} 页的页面尺寸无效。")
+        page.get_contents()
+
+
+def validate_pdf_file(path: str | Path, expected_pages: int) -> None:
+    """Reopen a temporary or final PDF file and validate its page tree."""
+    _require_pypdf()
+    reader = PdfReader(str(path), strict=True)
+    if reader.is_encrypted:
+        raise ValueError("输出 PDF 意外处于加密状态。")
+    actual_pages = len(reader.pages)
+    if actual_pages != expected_pages:
+        raise ValueError(
+            f"输出 PDF 页数校验失败：预期 {expected_pages} 页，实际为 {actual_pages} 页。"
+        )
+    for page_number, page in enumerate(reader.pages, start=1):
+        width = float(page.mediabox.width)
+        height = float(page.mediabox.height)
+        if width <= 0 or height <= 0:
+            raise ValueError(f"输出 PDF 第 {page_number} 页的页面尺寸无效。")
+        page.get_contents()
+
+
+def save_validated_pdf(
+    data: bytes,
+    output_path: str | Path,
+    expected_pages: int,
+    input_paths: Iterable[str | Path] = (),
+) -> Path:
+    """Write to a sibling temporary file, reopen it, then atomically publish it."""
+    output_path = Path(output_path).expanduser().resolve()
+    inputs = {Path(path).expanduser().resolve() for path in input_paths}
+    if output_path in inputs:
+        raise ValueError("输出文件不能覆盖输入 PDF，请选择另一个文件名。")
+    if not output_path.parent.is_dir():
+        raise FileNotFoundError(f"输出文件夹不存在：\n{output_path.parent}")
+
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", suffix=".pdf", prefix=".pdf-tool-",
+            dir=output_path.parent, delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        validate_pdf_file(temporary_path, expected_pages)
+        temporary_path.replace(output_path)
+        return output_path
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def merge_pdfs(
+    paths: Iterable[str | Path],
+    progress: ProgressCallback | None = None,
+) -> tuple[bytes, int]:
+    _require_pypdf()
+    paths = [Path(path).expanduser() for path in paths]
+    if len(paths) < 2:
+        raise ValueError("请至少添加两个 PDF。")
+
+    writer = PdfWriter()
+    expected_pages = 0
+    for index, path in enumerate(paths, start=1):
+        reader = open_pdf(path)
+        expected_pages += len(reader.pages)
+        writer.append(reader)
+        if progress:
+            progress(f"正在读取文件 {index}/{len(paths)}：{path.name}", int(index * 80 / len(paths)))
+
+    if progress:
+        progress("正在检查合并结果…", 88)
+    data = _to_bytes(writer)
+    validate_pdf_bytes(data, expected_pages)
+    if progress:
+        progress("合并结果检查通过。", 94)
+    return data, expected_pages
+
+
+def replace_page_range(
+    original_path: str | Path,
+    replacement_path: str | Path,
+    start_page: int,
+    end_page: int,
+    progress: ProgressCallback | None = None,
+) -> tuple[bytes, int, int]:
+    """Replace a one-based inclusive target range with every replacement page."""
+    _require_pypdf()
+    original = open_pdf(original_path)
+    replacement = open_pdf(replacement_path)
+    total_original = len(original.pages)
+    if start_page < 1 or end_page < start_page or end_page > total_original:
+        raise ValueError(f"原 PDF 共 {total_original} 页，请填写有效的页码范围。")
+    replacement_count = len(replacement.pages)
+    if replacement_count == 0:
+        raise ValueError("替换用 PDF 没有页面。")
+
+    writer = PdfWriter()
+    start_index = start_page - 1
+    end_index = end_page
+    for index, page in enumerate(original.pages):
+        if index == start_index:
+            for replacement_page in replacement.pages:
+                writer.add_page(replacement_page)
+        if not (start_index <= index < end_index):
+            writer.add_page(page)
+        if progress and (index == total_original - 1 or index % 25 == 0):
+            progress(
+                f"正在处理原 PDF 第 {index + 1}/{total_original} 页…",
+                10 + int((index + 1) * 75 / total_original),
+            )
+    _copy_metadata(writer, original)
+    expected_pages = total_original - (end_page - start_page + 1) + replacement_count
+    if progress:
+        progress("正在检查替换结果…", 88)
+    data = _to_bytes(writer)
+    validate_pdf_bytes(data, expected_pages)
+    if progress:
+        progress("替换结果检查通过。", 94)
+    return data, expected_pages, replacement_count

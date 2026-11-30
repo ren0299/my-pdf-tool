@@ -8,6 +8,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from pdf_operations import merge_pdfs, replace_page_range, save_validated_pdf
+
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
 
@@ -186,12 +188,14 @@ class PdfTool:
             return
         try:
             self._check_output_path(output, paths)
-            writer = PdfWriter()
-            for path in paths:
-                writer.append(self._reader(path))
-            with open(output, "wb") as stream:
-                writer.write(stream)
-            messagebox.showinfo("完成", f"已合并 {len(paths)} 个 PDF：\n{output}", parent=self.root)
+            data, page_count = merge_pdfs(paths)
+            saved_path = save_validated_pdf(data, output, page_count, paths)
+            messagebox.showinfo(
+                "完成",
+                f"已合并 {len(paths)} 个 PDF，共 {page_count} 页。\n"
+                f"输出文件已重新打开并通过校验：\n{saved_path}",
+                parent=self.root,
+            )
         except Exception as exc:
             messagebox.showerror("合并失败", str(exc), parent=self.root)
 
@@ -225,29 +229,16 @@ class PdfTool:
         try:
             self._check_output_path(output, (original_path, replacement_path))
             start, end = self._parse_range(self.pages_var.get())
-            original = self._reader(original_path)
-            replacement = self._reader(replacement_path)
-            if end > len(original.pages):
-                raise ValueError(f"原 PDF 只有 {len(original.pages)} 页，所选范围超出页数。")
-            if not replacement.pages:
-                raise ValueError("替换用 PDF 没有页面。")
-
-            writer = PdfWriter()
-            for index, page in enumerate(original.pages):
-                if index == start:
-                    for replacement_page in replacement.pages:
-                        writer.add_page(replacement_page)
-                if not (start <= index < end):
-                    writer.add_page(page)
-            if original.metadata:
-                metadata = {str(k): str(v) for k, v in original.metadata.items() if k and v is not None}
-                if metadata:
-                    writer.add_metadata(metadata)
-            with open(output, "wb") as stream:
-                writer.write(stream)
+            data, page_count, replacement_count = replace_page_range(
+                original_path, replacement_path, start + 1, end
+            )
+            saved_path = save_validated_pdf(
+                data, output, page_count, (original_path, replacement_path)
+            )
             messagebox.showinfo(
                 "完成",
-                f"已替换原 PDF 第 {start + 1}–{end} 页，使用了 {len(replacement.pages)} 页。\n{output}",
+                f"已替换原 PDF 第 {start + 1}–{end} 页，使用了 {replacement_count} 页。\n"
+                f"输出文件共 {page_count} 页，已重新打开并通过校验：\n{saved_path}",
                 parent=self.root,
             )
         except Exception as exc:

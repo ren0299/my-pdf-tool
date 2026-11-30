@@ -8,9 +8,11 @@ from pathlib import Path
 import sys
 
 try:
-    from pypdf import PdfReader, PdfWriter
+    from pypdf import PdfReader
 except ImportError:
     sys.exit("Missing dependency 'pypdf'. Install it with: python -m pip install pypdf")
+
+from pdf_operations import replace_page_range, save_validated_pdf
 
 
 def main() -> None:
@@ -23,40 +25,16 @@ def main() -> None:
         if not path.is_file():
             sys.exit(f"Input file not found: {path}")
 
-    original = PdfReader(str(original_path))
-    replacement = PdfReader(str(replacement_path))
-
-    if original.is_encrypted or replacement.is_encrypted:
-        sys.exit("Encrypted PDFs are not supported by this script.")
-    if len(original.pages) < 7:
-        sys.exit(f"1.pdf has {len(original.pages)} pages; it must have at least 7.")
-    if not replacement.pages:
-        sys.exit("2.pdf has no pages to use as the replacement.")
-
-    writer = PdfWriter()
-    for index, page in enumerate(original.pages):
-        if index == 6:
-            for replacement_page in replacement.pages:
-                writer.add_page(replacement_page)
-        else:
-            writer.add_page(page)
-
-    if original.metadata:
-        metadata = {
-            str(key): str(value)
-            for key, value in original.metadata.items()
-            if key and value is not None
-        }
-        if metadata:
-            writer.add_metadata(metadata)
-
-    with output_path.open("wb") as output_file:
-        writer.write(output_file)
+    data, page_count, replacement_count = replace_page_range(
+        original_path, replacement_path, 7, 7
+    )
+    save_validated_pdf(data, output_path, page_count, (original_path, replacement_path))
 
     print(f"Created: {output_path}")
     print(
-        f"Page 7 of 1.pdf was replaced with {len(replacement.pages)} page(s) from 2.pdf."
+        f"Page 7 of 1.pdf was replaced with {replacement_count} page(s) from 2.pdf."
     )
+    print(f"Output PDF reopened and validated ({page_count} pages).")
 
 
 if __name__ == "__main__":
