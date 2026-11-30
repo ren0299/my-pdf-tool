@@ -80,6 +80,27 @@ class PdfTool:
         self.progress = ttk.Progressbar(bar, mode="determinate", maximum=100, length=220)
         self.progress.pack(side="right")
 
+    def _bind_mousewheel(self, widget, canvas) -> None:
+        def scroll(event):
+            if getattr(event, "num", None) == 4:
+                amount = -1
+            elif getattr(event, "num", None) == 5:
+                amount = 1
+            else:
+                delta = getattr(event, "delta", 0)
+                amount = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+            canvas.yview_scroll(amount, "units")
+            return "break"
+
+        widget.bind("<MouseWheel>", scroll)
+        widget.bind("<Button-4>", scroll)
+        widget.bind("<Button-5>", scroll)
+
+    def _bind_mousewheel_tree(self, widget, canvas) -> None:
+        self._bind_mousewheel(widget, canvas)
+        for child in widget.winfo_children():
+            self._bind_mousewheel_tree(child, canvas)
+
     def _run_background(self, title: str, work, done) -> None:
         if self._busy:
             return
@@ -254,6 +275,8 @@ class PdfTool:
         self.rotation_gallery.bind("<Configure>", lambda _event: self.rotation_canvas.configure(scrollregion=self.rotation_canvas.bbox("all")))
         self.rotation_canvas.create_window((0, 0), window=self.rotation_gallery, anchor="nw")
         self.rotation_canvas.configure(yscrollcommand=scrollbar.set)
+        self._bind_mousewheel(self.rotation_canvas, self.rotation_canvas)
+        self._bind_mousewheel(self.rotation_gallery, self.rotation_canvas)
         self.rotation_canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         nav = ttk.Frame(browser)
@@ -368,6 +391,7 @@ class PdfTool:
             self.rotation_photo_refs.append(photo)
             tile = ttk.LabelFrame(self.rotation_gallery, text=f"第 {index + 1} 页" + (f" · 待旋转 {angle}°" if angle else ""), padding=5)
             tile.grid(row=offset // 4, column=offset % 4, padx=6, pady=6, sticky="n")
+            self._bind_mousewheel_tree(tile, self.rotation_canvas)
             page_button = tk.Button(tile, image=photo, relief="sunken" if index in self.rotation_selected else "raised", bd=3 if index in self.rotation_selected else 1, command=lambda number=index: self._toggle_rotation_selection(number))
             page_button.pack()
             actions = ttk.Frame(tile)
@@ -465,6 +489,8 @@ class PdfTool:
         gallery.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.create_window((0, 0), window=gallery, anchor="nw")
         canvas.configure(yscrollcommand=scrollbar.set)
+        self._bind_mousewheel(canvas, canvas)
+        self._bind_mousewheel(gallery, canvas)
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         buttons = {}
@@ -506,6 +532,7 @@ class PdfTool:
                         state["photos"].append(photo)
                         button = tk.Button(gallery, image=photo, compound="top", text=f"第 {number + 1} 页" + (" ✓" if number in state["selected"] else ""), relief="sunken" if number in state["selected"] else "raised", command=lambda i=number: toggle(i))
                         button.grid(row=(number % 24) // 4, column=number % 4, padx=8, pady=8)
+                        self._bind_mousewheel(button, canvas)
                         buttons[number] = button
                     elif kind == "error":
                         state["loading"] = False
@@ -946,4 +973,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
