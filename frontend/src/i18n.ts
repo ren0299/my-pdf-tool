@@ -1,6 +1,19 @@
 export type Language = "en" | "zh";
 
 const english: Record<string, string> = {
+  "编辑文字": "Edit Text",
+  "添加文字框": "Add text box",
+  "字体": "Font",
+  "缩放": "Zoom",
+  "完成": "Done",
+  "页面": "Pages",
+  "隐藏页面": "Hide pages",
+  "删除文字框": "Delete text box",
+  "调整文字框大小": "Resize text box",
+  "先在签名板上绘制签名": "Draw a signature first",
+  "文字编辑会保留在当前工作区页面中，可通过顶部撤销与重做恢复。": "Text edits stay with this workspace page and can be undone or redone from the top bar.",
+  "拖动缩略图改变文档顺序。": "Drag thumbnails to reorder pages.",
+  "添加": "Add",
   "合并 PDF": "Merge PDFs",
   "排列文件顺序，将多个 PDF 合成一个文档。": "Arrange files and combine them into one PDF.",
   "替换页面": "Replace pages",
