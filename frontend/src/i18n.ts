@@ -177,6 +177,12 @@ const english: Record<string, string> = {
   "此浏览器不支持直接替换；请使用另存为。": "This browser does not support direct Replace. Use Save As instead.",
   "已取得 {name} 的读写句柄。": "Read/write access is ready for {name}.",
   "使用上方按钮打开目标 PDF，才能启用直接替换。": "Use the button above to open the target PDF and enable direct Replace.",
+  "选择替换目标 PDF": "Choose PDF to replace",
+  "打开一个合并输入 PDF 作为直接替换目标。": "Choose a merge input PDF as the file to overwrite.",
+  "合并结果将替换 {name}；该 PDF 已包含在合并列表中。": "The merged PDF will replace {name}, which is included in the merge list.",
+  "选择一个合并输入文件作为覆盖目标；如尚未添加，会自动加入列表。": "Choose a merge input to overwrite. It will be added to the list if needed.",
+  "生成合并后的 PDF": "Prepare merged PDF",
+  "请先选择替换目标 PDF。": "Choose a PDF to replace first.",
 };
 
 export function translate(language: Language, source: string): string {

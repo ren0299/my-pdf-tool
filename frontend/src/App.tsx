@@ -7,7 +7,7 @@ type Tool = "merge" | "replace" | "rotate" | "batch";
 type Template = { id: string; name: string; targetPages: string; sourcePages: string; sourceNames: string[] };
 type LocalWritable = { write(data: Blob): Promise<void>; close(): Promise<void>; abort?: () => Promise<void> };
 type LocalFileHandle = { name: string; getFile(): Promise<File>; createWritable(): Promise<LocalWritable>; queryPermission?: (options: { mode: "readwrite" }) => Promise<PermissionState>; requestPermission?: (options: { mode: "readwrite" }) => Promise<PermissionState> };
-type ReplaceBackup = { handle: LocalFileHandle; blob: Blob; name: string; timestamp: number };
+type ReplaceBackup = { handle: LocalFileHandle; blob: Blob; name: string; timestamp: number; scope: "merge" | "original"; fileBefore?: File; fileAfter?: File };
 type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { description: string; accept: Record<string, string[]> }[]; multiple?: boolean }) => Promise<LocalFileHandle[]> };
 type DropProps = { title: string; hint: string; multiple?: boolean; files: File[]; onFiles: (files: File[]) => void };
 const LanguageContext = createContext<Language>("en");
@@ -171,11 +171,19 @@ export default function App() {
   }, [language]);
   const [tool, setTool] = useState<Tool>("merge");
   const [mergeFiles, setMergeFiles] = useState<File[]>([]);
+  const [mergeTargetHandle, setMergeTargetHandle] = useState<LocalFileHandle | null>(null);
+  const [mergeTargetFile, setMergeTargetFile] = useState<File | null>(null);
   const [original, setOriginal] = useState<File[]>([]);
   const [originalHandle, setOriginalHandle] = useState<LocalFileHandle | null>(null);
   const [replaceBackups, setReplaceBackups] = useState<ReplaceBackup[]>([]);
   const [resultBlob, setResultBlob] = useState<Blob | null>(null);
   const [resultName, setResultName] = useState("modified.pdf");
+  const [resultTool, setResultTool] = useState<Tool | null>(null);
+  const [resultHandle, setResultHandle] = useState<LocalFileHandle | null>(null);
+  const [resultTargetFile, setResultTargetFile] = useState<File | null>(null);
+  useEffect(() => {
+    if (!resultBlob) { setResultTool(null); setResultHandle(null); setResultTargetFile(null); }
+  }, [resultBlob]);
   const [sources, setSources] = useState<File[]>([]);
   const [batchOriginals, setBatchOriginals] = useState<File[]>([]);
   const [batchSources, setBatchSources] = useState<File[]>([]);
@@ -201,6 +209,9 @@ export default function App() {
   const sourceSelection = useMemo(() => pagesFromExpression(sourcePages, sourcePageCount), [sourcePages, sourcePageCount]);
 
   const process = async (label: string, endpoint: string, form: FormData, fallback: string, delivery: "download" | "preview" | "result" = "download") => {
+    const operationTool = tool;
+    const operationHandle = operationTool === "merge" ? mergeTargetHandle : originalHandle;
+    const operationTargetFile = operationTool === "merge" ? mergeTargetFile : original[0] || null;
     setBusy(true); setError(""); setStatus(label);
     try {
       const response = await fetch(endpoint, { method: "POST", body: form });
@@ -208,7 +219,7 @@ export default function App() {
       const blob = await response.blob();
       const outputName = getDownloadName(response, fallback);
       if (delivery === "preview") setReplacePreview(blob);
-      else if (delivery === "result") { setResultBlob(blob); setResultName(outputName); }
+      else if (delivery === "result") { setResultBlob(blob); setResultName(outputName); setResultTool(operationTool); setResultHandle(operationHandle); setResultTargetFile(operationTargetFile); }
       else saveDownload(blob, outputName);
       setStatus(translate(language, delivery === "preview" ? "替换预览已生成，可检查结果后再保存。" : delivery === "result" ? "输出已就绪：选择替换原文件或另存为。" : "处理完成，输出文件已通过校验并开始下载。"));
     } catch (reason) {
@@ -220,7 +231,8 @@ export default function App() {
   const runMerge = () => {
     const form = new FormData();
     mergeFiles.forEach((file) => form.append("files", file));
-    void process(translate(language, "正在本地合并并校验 PDF…"), "/api/merge", form, "merged.pdf");
+    setResultBlob(null);
+    void process(translate(language, "正在本地合并并校验 PDF…"), "/api/merge", form, "merged.pdf", "result");
   };
 
   const replaceForm = () => {
@@ -287,6 +299,23 @@ export default function App() {
     }
   };
 
+  const openMergeTargetWithHandle = async () => {
+    const pickerWindow = window as FilePickerWindow;
+    if (!pickerWindow.showOpenFilePicker) return;
+    try {
+      const [handle] = await pickerWindow.showOpenFilePicker({ types: [{ description: "PDF document", accept: { "application/pdf": [".pdf"] } }], multiple: false });
+      const file = await handle.getFile();
+      setMergeTargetHandle(handle);
+      setMergeTargetFile(file);
+      const existingIndex = mergeFiles.findIndex((item) => sameFile(item, file));
+      setMergeFiles(existingIndex < 0 ? [...mergeFiles, file] : mergeFiles.map((item, index) => index === existingIndex ? file : item));
+      setResultBlob(null); setError(""); setStatus("");
+    } catch (reason) {
+      if (reason instanceof DOMException && reason.name === "AbortError") return;
+      setError(reason instanceof Error ? reason.message : translate(language, "无法打开所选文件。"));
+    }
+  };
+
   const saveAsResult = () => {
     if (!resultBlob) return;
     saveDownload(resultBlob, resultName);
@@ -311,14 +340,23 @@ export default function App() {
   };
 
   const replaceOriginal = async () => {
-    if (!originalHandle || !resultBlob) return;
+    if (!resultHandle || !resultBlob || resultTool !== tool) return;
+    const handle = resultHandle;
+    const scope = tool === "merge" ? "merge" : "original";
+    const targetFileBefore = resultTargetFile;
     setBusy(true); setError(""); setStatus(translate(language, "正在安全替换原文件…"));
     try {
-      const previousFile = await originalHandle.getFile();
-      const backup: ReplaceBackup = { handle: originalHandle, blob: previousFile.slice(0, previousFile.size, previousFile.type), name: previousFile.name, timestamp: Date.now() };
-      await writeToHandle(originalHandle, resultBlob);
+      const previousFile = await handle.getFile();
+      const replacedFile = new File([resultBlob], previousFile.name, { type: "application/pdf", lastModified: Date.now() });
+      const backup: ReplaceBackup = { handle, blob: previousFile.slice(0, previousFile.size, previousFile.type), name: previousFile.name, timestamp: Date.now(), scope, ...(targetFileBefore ? { fileBefore: targetFileBefore, fileAfter: replacedFile } : {}) };
+      await writeToHandle(handle, resultBlob);
       setReplaceBackups((history) => [...history, backup]);
-      setOriginal([new File([resultBlob], previousFile.name, { type: "application/pdf", lastModified: Date.now() })]);
+      if (scope === "merge") {
+        setMergeTargetFile((file) => file === targetFileBefore ? replacedFile : file);
+        if (targetFileBefore) setMergeFiles((files) => files.map((file) => file === targetFileBefore ? replacedFile : file));
+      } else if (scope === "original") {
+        setOriginal((files) => originalHandle === handle ? [replacedFile] : files);
+      }
       setResultBlob(null); setReplacePreview(null); setRotations({}); setSelectedRotationPages([]);
       setStatus(translateFormat(language, "已替换 {name}。可以撤销恢复原文件。", { name: previousFile.name }));
     } catch (reason) {
@@ -335,8 +373,24 @@ export default function App() {
     setBusy(true); setError(""); setStatus(translate(language, "正在恢复替换前的文件…"));
     try {
       await writeToHandle(backup.handle, backup.blob);
-      setReplaceBackups((history) => history.slice(0, -1));
-      setOriginal([new File([backup.blob], backup.name, { type: "application/pdf", lastModified: Date.now() })]);
+      const restoredFile = new File([backup.blob], backup.name, { type: "application/pdf", lastModified: Date.now() });
+      setReplaceBackups((history) => {
+        const remaining = history.slice(0, -1);
+        for (let index = remaining.length - 1; index >= 0; index -= 1) {
+          const previous = remaining[index];
+          if (previous.scope === backup.scope && previous.handle === backup.handle) {
+            remaining[index] = { ...previous, fileAfter: restoredFile };
+            break;
+          }
+        }
+        return remaining;
+      });
+      if (backup.scope === "merge") {
+        setMergeFiles((files) => files.map((file) => file === backup.fileAfter ? restoredFile : file));
+        setMergeTargetFile((file) => file === backup.fileAfter ? restoredFile : file);
+      } else if (originalHandle === backup.handle) {
+        setOriginal((files) => files.some((file) => file === backup.fileAfter) ? [restoredFile] : files);
+      }
       setResultBlob(null); setReplacePreview(null); setRotations({}); setSelectedRotationPages([]);
       setStatus(translateFormat(language, "已恢复 {name} 的上一版本。", { name: backup.name }));
     } catch (reason) {
@@ -346,9 +400,12 @@ export default function App() {
     } finally { setBusy(false); }
   };
 
-  const reorderMergeFile = (from: number, to: number) => setMergeFiles((files) => {
-    const next = [...files]; const [item] = next.splice(from, 1); next.splice(to, 0, item); return next;
-  });
+  const reorderMergeFile = (from: number, to: number) => {
+    setResultBlob(null);
+    setMergeFiles((files) => {
+      const next = [...files]; const [item] = next.splice(from, 1); next.splice(to, 0, item); return next;
+    });
+  };
 
   const saveTemplate = () => {
     const templateSources = tool === "batch" ? batchSources : sources;
@@ -380,14 +437,16 @@ export default function App() {
       </aside>
 
       <main className="main-shell">
-        <header className="topbar"><div className="breadcrumbs"><span>{translate(language, "PDF 工具")}</span><b>/</b><strong>{selectedTool.title}</strong></div><div className="topbar-actions"><button className="button button-outline button-small" type="button" disabled={!replaceBackups.length || busy} onClick={() => void undoReplace()} title={replaceBackups.length ? translate(language, "恢复最近一次替换") : translate(language, "暂无可撤销的替换")}>↶ {translate(language, "撤销替换")}</button><button className="language-toggle" type="button" onClick={() => setLanguage(language === "en" ? "zh" : "en")} aria-label={translate(language, language === "en" ? "切换到中文" : "切换到英文")}>{language === "en" ? "中文" : "English"}</button><div className="local-badge"><span />{translate(language, "本地工作区")}</div></div></header>
+        <header className="topbar"><div className="breadcrumbs"><span>{translate(language, "PDF 工具")}</span><b>/</b><strong>{selectedTool.title}</strong></div><div className="topbar-actions"><button className="button button-outline button-small" type="button" disabled={!replaceBackups.length || busy} onClick={() => void undoReplace()} title={replaceBackups.length ? translate(language, "恢复最近一次替换") : translate(language, "暂无可撤销的替换")}>↶ {translate(language, "撤销")}</button><button className="language-toggle" type="button" onClick={() => setLanguage(language === "en" ? "zh" : "en")} aria-label={translate(language, language === "en" ? "切换到中文" : "切换到英文")}>{language === "en" ? "中文" : "English"}</button><div className="local-badge"><span />{translate(language, "本地工作区")}</div></div></header>
         <div className="work-area">
           <div className="page-heading"><div><div className="eyebrow">DOCUMENT WORKSPACE</div><h1>{selectedTool.title}</h1><p>{selectedTool.subtitle}</p></div><div className="heading-badge"><span className="heading-icon">{selectedTool.icon}</span><span>{translate(language, "无需上传到云端")}</span></div></div>
 
           {tool === "merge" && <section className="panel"><div className="panel-heading"><div><h2>{translate(language, "文件列表")}</h2><p>{translate(language, "拖动文件卡片调整合并顺序")}</p></div><span className="count-pill">{translateFormat(language, "{count} 个文件", { count: mergeFiles.length })}</span></div>
-            <DropZone title="添加 PDF 文件" hint="至少选择两个 PDF；拖入多个文件即可。" multiple files={mergeFiles} onFiles={(added) => setMergeFiles((old) => [...old, ...added.filter((file) => !old.some((item) => sameFile(item, file)))])} />
-            {mergeFiles.length > 0 && <div className="merge-order-list">{mergeFiles.map((file, index) => <div className="merge-row" key={`${file.name}-${file.lastModified}`} draggable onDragStart={(event) => event.dataTransfer.setData("text/plain", String(index))} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); reorderMergeFile(Number(event.dataTransfer.getData("text/plain")), index); }}><span className="drag-handle">⠿</span><span className="order-number">{String(index + 1).padStart(2, "0")}</span><span className="file-mini-icon">PDF</span><span className="merge-file-name">{file.name}</span><span className="file-chip-size">{formatBytes(file.size)}</span><button className="icon-button" title={translate(language, "上移")} disabled={index === 0} onClick={() => reorderMergeFile(index, index - 1)}>↑</button><button className="icon-button" title={translate(language, "下移")} disabled={index === mergeFiles.length - 1} onClick={() => reorderMergeFile(index, index + 1)}>↓</button><button className="icon-button remove-button" title={translate(language, "移除")} onClick={() => setMergeFiles((old) => old.filter((item) => item !== file))}>×</button></div>)}</div>}
-            <div className="panel-footer"><div className="footer-note"><span className="check-icon">✓</span>{translate(language, "合并结果会重新打开并检查页数与页面结构")}</div><button className="button button-primary" disabled={busy || mergeFiles.length < 2} onClick={runMerge}>{translate(language, "合并并下载")} <span>→</span></button></div>
+            <DropZone title="添加 PDF 文件" hint="至少选择两个 PDF；拖入多个文件即可。" multiple files={mergeFiles} onFiles={(added) => { setResultBlob(null); setMergeFiles((old) => [...old, ...added.filter((file) => !old.some((item) => sameFile(item, file))) ]); }} />
+            <button className="button button-outline button-small handle-picker" disabled={busy || !(window as FilePickerWindow).showOpenFilePicker} title={translate(language, "打开一个合并输入 PDF 作为直接替换目标。") } onClick={() => void openMergeTargetWithHandle()}>{translate(language, "选择替换目标 PDF")}</button>
+            <p className="helper-text handle-help">{!(window as FilePickerWindow).showOpenFilePicker ? translate(language, "此浏览器不支持直接替换；请使用另存为。") : mergeTargetHandle && mergeTargetFile ? translateFormat(language, "合并结果将替换 {name}；该 PDF 已包含在合并列表中。", { name: mergeTargetFile.name }) : translate(language, "选择一个合并输入文件作为覆盖目标；如尚未添加，会自动加入列表。")}</p>
+            {mergeFiles.length > 0 && <div className="merge-order-list">{mergeFiles.map((file, index) => <div className="merge-row" key={`${file.name}-${file.lastModified}`} draggable onDragStart={(event) => event.dataTransfer.setData("text/plain", String(index))} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); reorderMergeFile(Number(event.dataTransfer.getData("text/plain")), index); }}><span className="drag-handle">⠿</span><span className="order-number">{String(index + 1).padStart(2, "0")}</span><span className="file-mini-icon">PDF</span><span className="merge-file-name">{file.name}</span><span className="file-chip-size">{formatBytes(file.size)}</span><button className="icon-button" title={translate(language, "上移")} disabled={index === 0} onClick={() => reorderMergeFile(index, index - 1)}>↑</button><button className="icon-button" title={translate(language, "下移")} disabled={index === mergeFiles.length - 1} onClick={() => reorderMergeFile(index, index + 1)}>↓</button><button className="icon-button remove-button" title={translate(language, "移除")} onClick={() => { setResultBlob(null); if (file === mergeTargetFile) { setMergeTargetFile(null); setMergeTargetHandle(null); } setMergeFiles((old) => old.filter((item) => item !== file)); }}>×</button></div>)}</div>}
+            <div className="panel-footer"><div className="footer-note"><span className="check-icon">✓</span>{translate(language, "合并结果会重新打开并检查页数与页面结构")}</div><button className="button button-primary" disabled={busy || mergeFiles.length < 2} onClick={runMerge}>{translate(language, "生成合并后的 PDF")} <span>→</span></button></div>
           </section>}
 
           {tool === "replace" && <>
@@ -422,7 +481,7 @@ export default function App() {
           {tool === "batch" && <div className="two-column"><section className="panel"><div className="panel-heading"><div><h2>{translate(language, "批量输入文件")}</h2><p>{translate(language, "逐份处理；一份失败不会中断其他文件。")}</p></div><span className="step-number">01</span></div><DropZone title="原 PDF 文件" hint="添加多个目标 PDF。" multiple files={batchOriginals} onFiles={(files) => setBatchOriginals((old) => [...old, ...files.filter((file) => !old.some((item) => sameFile(item, file)))])} /><div className="divider" /><DropZone title="替换来源 PDF" hint="来源 PDF 按此处顺序依次拼接。" multiple files={batchSources} onFiles={(files) => setBatchSources((old) => [...old, ...files.filter((file) => !old.some((item) => sameFile(item, file)))])} /><div className="form-grid"><label>{translate(language, "目标页码")} <input value={batchTarget} onChange={(event) => setBatchTarget(event.target.value)} placeholder="2,5,8-10" /></label><label>{translate(language, "来源页码")} <input value={batchSourcePages} onChange={(event) => setBatchSourcePages(event.target.value)} placeholder="all" /></label></div><button className="button button-primary full-button" disabled={busy || !batchOriginals.length || !batchSources.length} onClick={runBatch}>{translate(language, "批量处理并下载 ZIP")} <span>→</span></button><p className="helper-text">{translate(language, "输出文件和 batch-results.json 会一起放进 ZIP；每个 PDF 在本机单独校验。")}</p></section>
             <section className="panel settings-panel"><div className="panel-heading"><div><h2>{translate(language, "规则模板")}</h2><p>{translate(language, "保存在当前浏览器，不包含 PDF 内容。")}</p></div><span className="step-number">02</span></div><div className="template-explainer"><span>▧</span><p>{translate(language, "模板记录目标页码、来源页码和来源文件名。下次选择相同来源文件后即可重复使用。")}</p></div><button className="button button-outline full-button" onClick={saveTemplate}>{translate(language, "＋ 保存替换规则")}</button><div className="template-list">{templates.length ? templates.map((template) => <div className="template-card" key={template.id}><button onClick={() => { setTargetPages(template.targetPages); setSourcePages(template.sourcePages); setBatchTarget(template.targetPages); setBatchSourcePages(template.sourcePages); setStatus(translateFormat(language, "模板“{name}”已载入，请重新选择来源文件。", { name: template.name })); }}><strong>{template.name}</strong><span>{translateFormat(language, "目标 {target} · 来源 {source}", { target: template.targetPages, source: template.sourcePages })}</span><small>{template.sourceNames.join("、")}</small></button><button className="icon-button remove-button" title={translate(language, "删除模板")} onClick={() => { const next = templates.filter((item) => item.id !== template.id); setTemplates(next); localStorage.setItem("pdf-workbench-templates", JSON.stringify(next)); }}>×</button></div>) : <div className="empty-template">{translate(language, "还没有保存的模板")}</div>}</div></section></div>}
 
-          {resultBlob && (tool === "replace" || tool === "rotate") && <div className="result-actions"><strong>{translate(language, "修改后的 PDF 已就绪")}</strong><div><button className="button button-outline" disabled={busy || !originalHandle} title={originalHandle ? "" : translate(language, "请先通过“打开原文件以启用替换”选择 PDF。")} onClick={() => void replaceOriginal()}>{translate(language, "替换原文件")}</button><button className="button button-primary" disabled={busy} onClick={saveAsResult}>{translate(language, "另存为")}</button></div></div>}
+          {resultBlob && resultTool === tool && (tool === "merge" || tool === "replace" || tool === "rotate") && <div className="result-actions"><strong>{translate(language, "修改后的 PDF 已就绪")}</strong><div><button className="button button-outline" disabled={busy || !resultHandle} title={resultHandle ? "" : translate(language, resultTool === "merge" ? "请先选择替换目标 PDF。" : "请先通过“打开原文件以启用替换”选择 PDF。")} onClick={() => void replaceOriginal()}>{translate(language, "替换原文件")}</button><button className="button button-primary" disabled={busy} onClick={saveAsResult}>{translate(language, "另存为")}</button></div></div>}
           {(busy || status || error) && <div className={`status-card ${error ? "status-error" : ""}`} role="status">{busy ? <span className="spinner" /> : <span className={error ? "error-mark" : "status-check"}>{error ? "!" : "✓"}</span>}<div><strong>{error ? translate(language, "处理未完成") : status || translate(language, "正在处理")}</strong>{error && <p>{error}</p>}</div>{!busy && !error && replaceBackups.length > 0 && <button className="button button-outline button-small" onClick={() => void undoReplace()}>{translate(language, "撤销")}</button>}{busy && <div className="progress-track"><span /></div>}</div>}
           <footer className="app-footer"><span>{translate(language, "PDF 工作台 · 本地页面处理")}</span><span>{translate(language, "文件不会离开这台电脑")}</span></footer>
         </div>
