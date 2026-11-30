@@ -10,7 +10,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from pdf_operations import merge_pdfs, replace_page_range, save_validated_pdf
+from pdf_operations import merge_pdfs, parse_page_selection, replace_selected_pages, save_validated_pdf
 from pdf_preview import render_page
 
 try:
@@ -136,9 +136,20 @@ class PdfTool:
         ttk.Label(tab, text="选择原 PDF、替换内容和要替换的页码", style="Title.TLabel").pack(anchor="w", pady=(0, 12))
 
         self.original_var = tk.StringVar()
-        self.replacement_var = tk.StringVar()
         self._file_row(tab, "原 PDF", self.original_var, self._browse_original)
-        self._file_row(tab, "替换用 PDF", self.replacement_var, self._browse_replacement)
+        source_box = ttk.LabelFrame(tab, text="替换来源 PDF（按列表顺序）", padding=8)
+        source_box.pack(fill="x", pady=5)
+        self.replacement_list = tk.Listbox(source_box, height=4, selectmode=tk.EXTENDED)
+        self.replacement_list.pack(fill="x", expand=True)
+        self._enable_drop(self.replacement_list, self._add_replacement_paths)
+        source_controls = ttk.Frame(source_box)
+        source_controls.pack(fill="x", pady=(6, 0))
+        ttk.Button(source_controls, text="添加来源…", command=self._browse_replacement).pack(side="left")
+        ttk.Button(source_controls, text="移除所选", command=self._remove_replacement).pack(side="left", padx=6)
+        self.source_pages_var = tk.StringVar(value="all")
+        ttk.Label(source_controls, text="各来源页码").pack(side="left", padx=(16, 4))
+        ttk.Entry(source_controls, textvariable=self.source_pages_var, width=18).pack(side="left")
+        ttk.Label(source_controls, text="例如 all 或 1,3,5-7（应用到每个来源）", style="Hint.TLabel").pack(side="left", padx=8)
 
         page_row = ttk.Frame(tab)
         page_row.pack(fill="x", pady=12)
@@ -146,12 +157,12 @@ class PdfTool:
         self.pages_var = tk.StringVar(value="7")
         page_entry = ttk.Entry(page_row, textvariable=self.pages_var, width=18)
         page_entry.pack(side="left", padx=(12, 8))
-        ttk.Label(page_row, text="例如：7 或 7-9（页码从 1 开始）", style="Hint.TLabel").pack(side="left")
+        ttk.Label(page_row, text="例如：7、2,5,8-10（页码从 1 开始）", style="Hint.TLabel").pack(side="left")
 
         ttk.Label(
             tab,
-            text="替换 PDF 的所有页面会放到所选范围的位置，原范围会被移除。\n"
-            "如果替换 PDF 页数与原范围不同，后续页面会自动顺延或前移。",
+            text="目标页可不连续；所选目标页会移除，替换来源按列表顺序、页码顺序插入到最早目标页的位置。\n"
+            "来源页码应用到每个来源 PDF；页数不同时，后续页面会自动顺延或前移。",
             style="Hint.TLabel",
             justify="left",
         ).pack(anchor="w", pady=(4, 20))
@@ -224,9 +235,19 @@ class PdfTool:
             self.original_var.set(path)
 
     def _browse_replacement(self) -> None:
-        path = filedialog.askopenfilename(title="选择替换用 PDF", filetypes=[("PDF 文件", "*.pdf")])
-        if path:
-            self.replacement_var.set(path)
+        paths = filedialog.askopenfilenames(title="选择替换来源 PDF（可多选）", filetypes=[("PDF 文件", "*.pdf")])
+        self._add_replacement_paths(paths)
+
+    def _add_replacement_paths(self, paths) -> None:
+        existing = set(self.replacement_list.get(0, tk.END))
+        for path in self._pdf_paths(paths):
+            if Path(path).is_file() and path not in existing:
+                self.replacement_list.insert(tk.END, path)
+                existing.add(path)
+
+    def _remove_replacement(self) -> None:
+        for index in reversed(self.replacement_list.curselection()):
+            self.replacement_list.delete(index)
 
     def _require_pypdf(self) -> bool:
         if PdfReader is None:
@@ -279,26 +300,29 @@ class PdfTool:
 
         self._run_background("正在合并 PDF…", work, done)
 
-    def _parse_range(self, value: str):
-        value = value.strip()
-        if "-" in value:
-            parts = value.split("-")
-            if len(parts) != 2:
-                raise ValueError("页码范围请写成 7-9。")
-            start, end = (int(part.strip()) for part in parts)
-        else:
-            start = end = int(value)
-        if start < 1 or end < start:
-            raise ValueError("请填写有效的页码或范围，例如 7 或 7-9。")
-        return start - 1, end
+    def _page_selections(self):
+        return parse_page_selection(self.pages_var.get())
+
+    def _replacement_sources(self):
+        paths = list(self.replacement_list.get(0, tk.END))
+        if not paths:
+            raise ValueError("请至少添加一个替换来源 PDF。")
+        expression = self.source_pages_var.get().strip()
+        return [(path, expression) for path in paths]
 
     def _replace(self) -> None:
         if not self._require_pypdf():
             return
         original_path = self.original_var.get().strip()
-        replacement_path = self.replacement_var.get().strip()
-        if not original_path or not replacement_path:
-            messagebox.showwarning("请选择文件", "请指定原 PDF 和替换用 PDF。", parent=self.root)
+        if not original_path:
+            messagebox.showwarning("请选择文件", "请指定原 PDF。", parent=self.root)
+            return
+        try:
+            sources = self._replacement_sources()
+            target_expression = self.pages_var.get().strip()
+            self._page_selections()
+        except Exception as exc:
+            messagebox.showwarning("页码或来源无效", str(exc), parent=self.root)
             return
         output = filedialog.asksaveasfilename(
             title="替换后的文件保存为", defaultextension=".pdf",
@@ -307,18 +331,17 @@ class PdfTool:
         if not output:
             return
         try:
-            self._check_output_path(output, (original_path, replacement_path))
-            start, end = self._parse_range(self.pages_var.get())
+            self._check_output_path(output, (original_path, *(path for path, _ in sources)))
         except Exception as exc:
             messagebox.showerror("替换失败", str(exc), parent=self.root)
             return
 
         def work(report):
-            data, page_count, replacement_count = replace_page_range(
-                original_path, replacement_path, start + 1, end, report
+            data, page_count, replacement_count = replace_selected_pages(
+                original_path, sources, target_expression, report
             )
             saved_path = save_validated_pdf(
-                data, output, page_count, (original_path, replacement_path)
+                data, output, page_count, (original_path, *(path for path, _ in sources))
             )
             report("输出文件已重新打开并通过校验。", 100)
             return page_count, replacement_count, saved_path
@@ -328,7 +351,7 @@ class PdfTool:
                 messagebox.showerror("替换失败", result, parent=self.root)
             else:
                 page_count, replacement_count, saved_path = result
-                messagebox.showinfo("完成", f"已替换原 PDF 第 {start + 1}–{end} 页，使用了 {replacement_count} 页。\n输出文件共 {page_count} 页，已重新打开并通过校验：\n{saved_path}", parent=self.root)
+                messagebox.showinfo("完成", f"已替换原 PDF 的 {target_expression} 页，共使用 {replacement_count} 个来源页。\n输出文件共 {page_count} 页，已重新打开并通过校验：\n{saved_path}", parent=self.root)
 
         self._run_background("正在替换页面…", work, done)
 
@@ -339,23 +362,24 @@ class PdfTool:
             messagebox.showerror("缺少依赖", "页面预览需要 Pillow 和 pypdfium2：\npython -m pip install Pillow pypdfium2", parent=self.root)
             return
         original_path = self.original_var.get().strip()
-        replacement_path = self.replacement_var.get().strip()
-        if not original_path or not replacement_path:
-            messagebox.showwarning("请选择文件", "请先指定原 PDF 和替换用 PDF。", parent=self.root)
+        if not original_path:
+            messagebox.showwarning("请选择文件", "请先指定原 PDF。", parent=self.root)
             return
         try:
-            start, end = self._parse_range(self.pages_var.get())
+            sources = self._replacement_sources()
+            targets = self._page_selections()
+            target_expression = self.pages_var.get().strip()
         except Exception as exc:
             messagebox.showerror("预览失败", str(exc), parent=self.root)
             return
 
         def work(report):
             report("正在生成预览 PDF…", 15)
-            data, _, _ = replace_page_range(original_path, replacement_path, start + 1, end, report)
+            data, _, _ = replace_selected_pages(original_path, sources, target_expression, report)
             report("正在渲染替换前页面…", 92)
-            before = render_page(original_path, start + 1)
+            before = render_page(original_path, targets[0] + 1)
             report("正在渲染替换后页面…", 97)
-            after = render_page(data, start + 1)
+            after = render_page(data, targets[0] + 1)
             return before, after
 
         def done(kind, result):

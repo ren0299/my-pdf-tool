@@ -156,24 +156,77 @@ def replace_page_range(
     progress: ProgressCallback | None = None,
 ) -> tuple[bytes, int, int]:
     """Replace a one-based inclusive target range with every replacement page."""
+    return replace_selected_pages(
+        original_path, [(replacement_path, "all")], f"{start_page}-{end_page}", progress
+    )
+
+
+def parse_page_selection(expression: str, page_count: int | None = None) -> list[int]:
+    """Parse 1-based pages such as '1,3,5-7' or 'all' into zero-based indices."""
+    value = expression.strip().lower()
+    if value == "all":
+        if page_count is None:
+            raise ValueError("选择全部页面时必须提供 PDF 页数。")
+        return list(range(page_count))
+    if not value:
+        raise ValueError("请填写页码，例如 1,3,5-7。")
+    selected = []
+    seen = set()
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError("页码列表中有空项，请使用 1,3,5-7 这样的格式。")
+        pieces = part.split("-")
+        if len(pieces) == 1:
+            start = end = int(pieces[0])
+        elif len(pieces) == 2:
+            start, end = (int(piece.strip()) for piece in pieces)
+        else:
+            raise ValueError("页码范围格式无效，请使用 1,3,5-7。")
+        if start < 1 or end < start:
+            raise ValueError(f"页码范围无效：{part}")
+        for page in range(start, end + 1):
+            if page in seen:
+                raise ValueError(f"页码 {page} 重复出现。")
+            if page_count is not None and page > page_count:
+                raise ValueError(f"PDF 共 {page_count} 页，页码 {page} 超出范围。")
+            seen.add(page)
+            selected.append(page - 1)
+    return selected
+
+
+def replace_selected_pages(
+    original_path: str | Path,
+    replacement_sources: Iterable[tuple[str | Path, str]],
+    target_expression: str,
+    progress: ProgressCallback | None = None,
+) -> tuple[bytes, int, int]:
+    """Replace arbitrary original pages using ordered selections from PDFs."""
     _require_pypdf()
     original = open_pdf(original_path)
-    replacement = open_pdf(replacement_path)
     total_original = len(original.pages)
-    if start_page < 1 or end_page < start_page or end_page > total_original:
-        raise ValueError(f"原 PDF 共 {total_original} 页，请填写有效的页码范围。")
-    replacement_count = len(replacement.pages)
+    targets = parse_page_selection(target_expression, total_original)
+    if not targets:
+        raise ValueError("至少选择一个原 PDF 目标页。")
+    replacements = []
+    for source_path, source_expression in replacement_sources:
+        source = open_pdf(source_path)
+        source_pages = parse_page_selection(source_expression, len(source.pages))
+        replacements.extend(source.pages[index] for index in source_pages)
+        if progress:
+            progress(f"已读取替换来源：{Path(source_path).name}", 8)
+    replacement_count = len(replacements)
     if replacement_count == 0:
         raise ValueError("替换用 PDF 没有页面。")
 
     writer = PdfWriter()
-    start_index = start_page - 1
-    end_index = end_page
+    insertion_index = min(targets)
+    target_set = set(targets)
     for index, page in enumerate(original.pages):
-        if index == start_index:
-            for replacement_page in replacement.pages:
+        if index == insertion_index:
+            for replacement_page in replacements:
                 writer.add_page(replacement_page)
-        if not (start_index <= index < end_index):
+        if index not in target_set:
             writer.add_page(page)
         if progress and (index == total_original - 1 or index % 25 == 0):
             progress(
@@ -181,7 +234,7 @@ def replace_page_range(
                 10 + int((index + 1) * 75 / total_original),
             )
     _copy_metadata(writer, original)
-    expected_pages = total_original - (end_page - start_page + 1) + replacement_count
+    expected_pages = total_original - len(target_set) + replacement_count
     if progress:
         progress("正在检查替换结果…", 88)
     data = _to_bytes(writer)
