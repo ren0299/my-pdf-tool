@@ -239,38 +239,190 @@ class PdfTool:
     def _build_rotate_tab(self) -> None:
         tab = self.rotate_tab
         ttk.Label(tab, text="旋转 PDF 页面", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(tab, text="选择一个页面、多个不连续页面或全部页面；原文件不会被覆盖。", style="Hint.TLabel").pack(anchor="w", pady=(4, 14))
+        ttk.Label(tab, text="在缩略图上选择页面，逐页旋转或对选中页批量旋转。旋转预览会先显示在缩略图上，保存时生成新 PDF。", style="Hint.TLabel").pack(anchor="w", pady=(4, 10))
         self.rotate_input_var = tk.StringVar()
         self._file_row(tab, "原 PDF", self.rotate_input_var, self._browse_rotate_input)
-        row = ttk.Frame(tab)
-        row.pack(fill="x", pady=12)
-        ttk.Label(row, text="页码").pack(side="left")
-        self.rotate_pages_var = tk.StringVar(value="all")
-        ttk.Entry(row, textvariable=self.rotate_pages_var, width=28).pack(side="left", padx=10)
-        ttk.Label(row, text="all 或 2、2,5,8-10（从 1 开始）", style="Hint.TLabel").pack(side="left")
-        ttk.Button(row, text="缩略图选择…", command=self._pick_rotation_thumbnails).pack(side="right")
-        rotation = ttk.Frame(tab)
-        rotation.pack(anchor="w", pady=8)
-        ttk.Label(rotation, text="旋转方向").pack(side="left")
-        self.rotation_degrees_var = tk.StringVar(value="90° 顺时针")
-        ttk.Combobox(rotation, textvariable=self.rotation_degrees_var, values=("90° 顺时针", "90° 逆时针", "180°"), state="readonly", width=16).pack(side="left", padx=10)
-        ttk.Button(tab, text="旋转所选页面并另存为…", command=self._rotate_pages).pack(anchor="e", pady=12)
-        ttk.Label(tab, text="例如，页码输入 4 会单独旋转第 4 页；输入 1,3-6 可批量旋转；输入 all 可旋转整份 PDF。处理期间可查看底部进度。", style="Hint.TLabel", wraplength=800, justify="left").pack(anchor="w", pady=20)
+        browser = ttk.Frame(tab)
+        browser.pack(fill="both", expand=True, pady=6)
+        self.rotation_info_var = tk.StringVar(value="选择 PDF 后点击“加载页面缩略图”")
+        ttk.Label(browser, textvariable=self.rotation_info_var).pack(anchor="w", pady=(2, 6))
+        gallery_wrap = ttk.Frame(browser)
+        gallery_wrap.pack(fill="both", expand=True)
+        self.rotation_canvas = tk.Canvas(gallery_wrap, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(gallery_wrap, orient="vertical", command=self.rotation_canvas.yview)
+        self.rotation_gallery = ttk.Frame(self.rotation_canvas)
+        self.rotation_gallery.bind("<Configure>", lambda _event: self.rotation_canvas.configure(scrollregion=self.rotation_canvas.bbox("all")))
+        self.rotation_canvas.create_window((0, 0), window=self.rotation_gallery, anchor="nw")
+        self.rotation_canvas.configure(yscrollcommand=scrollbar.set)
+        self.rotation_canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        nav = ttk.Frame(browser)
+        nav.pack(fill="x", pady=5)
+        ttk.Button(nav, text="加载页面缩略图", command=self._load_rotation_thumbnails).pack(side="left")
+        ttk.Button(nav, text="上一组", command=lambda: self._change_rotation_group(-1)).pack(side="left", padx=(12, 4))
+        ttk.Button(nav, text="下一组", command=lambda: self._change_rotation_group(1)).pack(side="left")
+
+        controls = ttk.LabelFrame(tab, text="页面旋转", padding=8)
+        controls.pack(fill="x", pady=(2, 0))
+        ttk.Button(controls, text="选中页顺时针 90°", command=lambda: self._rotate_selected_visual(90)).pack(side="left")
+        ttk.Button(controls, text="选中页逆时针 90°", command=lambda: self._rotate_selected_visual(-90)).pack(side="left", padx=5)
+        ttk.Button(controls, text="全部页面顺时针 90°", command=lambda: self._rotate_all_visual(90)).pack(side="left", padx=(12, 5))
+        ttk.Button(controls, text="全部页面逆时针 90°", command=lambda: self._rotate_all_visual(-90)).pack(side="left")
+        ttk.Button(controls, text="清除待旋转操作", command=self._reset_visual_rotations).pack(side="left", padx=12)
+        ttk.Button(controls, text="另存为并校验…", command=self._rotate_pages).pack(side="right")
+        self.rotation_selected = set()
+        self.rotation_angles = {}
+        self.rotation_images = {}
+        self.rotation_photo_refs = []
+        self.rotation_page_count = 0
+        self.rotation_group = 0
+        self.rotation_loading = False
+        self.rotation_generation = 0
+        self.rotation_queue = queue.Queue()
+        self.root.after(80, self._poll_rotation_thumbnails)
 
     def _browse_rotate_input(self) -> None:
         path = filedialog.askopenfilename(title="选择要旋转的 PDF", filetypes=[("PDF 文件", "*.pdf")])
         if path:
             self.rotate_input_var.set(path)
+            self._load_rotation_thumbnails()
 
-    def _pick_target_thumbnails(self) -> None:
-        self._open_thumbnail_picker(self.original_var.get().strip(), self.pages_var.get(), self.pages_var.set)
+    def _load_rotation_thumbnails(self) -> None:
+        path = self.rotate_input_var.get().strip()
+        if not path or not Path(path).is_file():
+            messagebox.showwarning("请选择 PDF", "请先选择一个有效的 PDF 文件。", parent=self.root)
+            return
+        if ImageTk is None:
+            messagebox.showerror("缺少依赖", "页面缩略图需要 Pillow 和 pypdfium2。", parent=self.root)
+            return
+        try:
+            page_count = len(self._reader(path).pages)
+        except Exception as exc:
+            messagebox.showerror("无法读取 PDF", str(exc), parent=self.root)
+            return
+        if getattr(self, "_active_rotation_path", None) != str(Path(path).resolve()):
+            self.rotation_selected.clear()
+            self.rotation_angles.clear()
+            self._active_rotation_path = str(Path(path).resolve())
+        self.rotation_page_count = page_count
+        self.rotation_group = 0
+        self.rotation_images.clear()
+        self.rotation_generation += 1
+        self._render_rotation_group(path)
 
-    def _pick_source_thumbnails(self) -> None:
-        paths = self.replacement_list.get(0, tk.END)
-        self._open_thumbnail_picker(paths[0] if paths else "", self.source_pages_var.get(), self.source_pages_var.set)
+    def _render_rotation_group(self, path: str) -> None:
+        if self.rotation_loading:
+            self._pending_rotation_path = path
+            return
+        self._pending_rotation_path = None
+        first = self.rotation_group * 24
+        last = min(first + 24, self.rotation_page_count)
+        self.rotation_loading = True
+        generation = self.rotation_generation
+        self.rotation_info_var.set(f"正在加载页面 {first + 1}–{last} / {self.rotation_page_count}…")
 
-    def _pick_rotation_thumbnails(self) -> None:
-        self._open_thumbnail_picker(self.rotate_input_var.get().strip(), self.rotate_pages_var.get(), self.rotate_pages_var.set)
+        def worker():
+            try:
+                for index in range(first, last):
+                    self.rotation_queue.put((generation, "image", index, render_page(path, index + 1, max_width=140)))
+                self.rotation_queue.put((generation, "complete", None, None))
+            except Exception as exc:
+                self.rotation_queue.put((generation, "error", None, str(exc)))
+        threading.Thread(target=worker, daemon=True, name="rotation-thumbnails").start()
+
+    def _poll_rotation_thumbnails(self) -> None:
+        try:
+            while True:
+                generation, kind, index, value = self.rotation_queue.get_nowait()
+                if generation != self.rotation_generation:
+                    if kind in ("complete", "error"):
+                        self.rotation_loading = False
+                        pending_path = getattr(self, "_pending_rotation_path", None)
+                        if pending_path:
+                            self._render_rotation_group(pending_path)
+                    continue
+                if kind == "image":
+                    self.rotation_images[index] = value
+                    self._redraw_rotation_gallery()
+                elif kind == "error":
+                    self.rotation_loading = False
+                    self.rotation_info_var.set(f"缩略图加载失败：{value}")
+                else:
+                    self.rotation_loading = False
+                    first = self.rotation_group * 24 + 1
+                    last = min(first + 23, self.rotation_page_count)
+                    self.rotation_info_var.set(f"页面 {first}–{last} / {self.rotation_page_count}；已选 {len(self.rotation_selected)} 页；待旋转 {len(self.rotation_angles)} 页")
+        except queue.Empty:
+            pass
+        self.root.after(80, self._poll_rotation_thumbnails)
+
+    def _redraw_rotation_gallery(self) -> None:
+        for child in self.rotation_gallery.winfo_children():
+            child.destroy()
+        self.rotation_photo_refs = []
+        first = self.rotation_group * 24
+        for offset, (index, base_image) in enumerate(sorted(self.rotation_images.items())):
+            angle = self.rotation_angles.get(index, 0)
+            view = base_image.rotate(-angle, expand=True) if angle else base_image
+            photo = ImageTk.PhotoImage(view)
+            self.rotation_photo_refs.append(photo)
+            tile = ttk.LabelFrame(self.rotation_gallery, text=f"第 {index + 1} 页" + (f" · 待旋转 {angle}°" if angle else ""), padding=5)
+            tile.grid(row=offset // 4, column=offset % 4, padx=6, pady=6, sticky="n")
+            page_button = tk.Button(tile, image=photo, relief="sunken" if index in self.rotation_selected else "raised", bd=3 if index in self.rotation_selected else 1, command=lambda number=index: self._toggle_rotation_selection(number))
+            page_button.pack()
+            actions = ttk.Frame(tile)
+            actions.pack(fill="x", pady=(4, 0))
+            ttk.Button(actions, text="↶ 单页", width=8, command=lambda number=index: self._apply_visual_rotation([number], -90)).pack(side="left")
+            ttk.Button(actions, text="单页 ↷", width=8, command=lambda number=index: self._apply_visual_rotation([number], 90)).pack(side="right")
+        self.rotation_canvas.configure(scrollregion=self.rotation_canvas.bbox("all"))
+
+    def _toggle_rotation_selection(self, index: int) -> None:
+        if index in self.rotation_selected:
+            self.rotation_selected.remove(index)
+        else:
+            self.rotation_selected.add(index)
+        self._redraw_rotation_gallery()
+        self.rotation_info_var.set(f"页面 {self.rotation_group * 24 + 1}–{min(self.rotation_group * 24 + 24, self.rotation_page_count)} / {self.rotation_page_count}；已选 {len(self.rotation_selected)} 页；待旋转 {len(self.rotation_angles)} 页")
+
+    def _apply_visual_rotation(self, pages, degrees: int) -> None:
+        if not pages:
+            return
+        for index in pages:
+            angle = (self.rotation_angles.get(index, 0) + degrees) % 360
+            if angle:
+                self.rotation_angles[index] = angle
+            else:
+                self.rotation_angles.pop(index, None)
+        self._redraw_rotation_gallery()
+        self.rotation_info_var.set(f"已选 {len(self.rotation_selected)} 页；待旋转 {len(self.rotation_angles)} 页。点击缩略图可选中，单页按钮可独立旋转。")
+
+    def _rotate_selected_visual(self, degrees: int) -> None:
+        if not self.rotation_selected:
+            messagebox.showinfo("尚未选择页面", "点击页面缩略图选中页面后，再执行批量旋转。", parent=self.root)
+            return
+        self._apply_visual_rotation(sorted(self.rotation_selected), degrees)
+
+    def _rotate_all_visual(self, degrees: int) -> None:
+        if not self.rotation_page_count:
+            messagebox.showinfo("尚未加载页面", "先选择 PDF 并加载页面缩略图。", parent=self.root)
+            return
+        self._apply_visual_rotation(range(self.rotation_page_count), degrees)
+
+    def _change_rotation_group(self, delta: int) -> None:
+        target = self.rotation_group + delta
+        if self.rotation_loading or not self.rotation_page_count or not (0 <= target < math.ceil(self.rotation_page_count / 24)):
+            return
+        self.rotation_group = target
+        self.rotation_images.clear()
+        self.rotation_generation += 1
+        self.rotation_canvas.yview_moveto(0)
+        self._render_rotation_group(self.rotate_input_var.get().strip())
+
+    def _reset_visual_rotations(self) -> None:
+        self.rotation_angles.clear()
+        self.rotation_selected.clear()
+        self._redraw_rotation_gallery()
+        self.rotation_info_var.set("已清除待旋转操作。")
 
     def _open_thumbnail_picker(self, path: str, initial: str, on_apply) -> None:
         if not path or not Path(path).is_file():
@@ -397,14 +549,11 @@ class PdfTool:
         if not self._require_pypdf():
             return
         input_path = self.rotate_input_var.get().strip()
-        expression = self.rotate_pages_var.get().strip()
         if not input_path:
             messagebox.showwarning("请选择文件", "请指定要旋转的 PDF。", parent=self.root)
             return
-        try:
-            parse_page_selection(expression)
-        except Exception as exc:
-            messagebox.showerror("页码无效", str(exc), parent=self.root)
+        if not self.rotation_angles:
+            messagebox.showinfo("没有待保存的旋转", "请先使用页面缩略图上的单页按钮，或旋转选中页/全部页面。", parent=self.root)
             return
         suggested = f"{Path(input_path).stem}_rotated.pdf"
         output = filedialog.asksaveasfilename(title="旋转后的文件保存为", defaultextension=".pdf", initialfile=suggested, filetypes=[("PDF 文件", "*.pdf")])
@@ -415,10 +564,10 @@ class PdfTool:
         except Exception as exc:
             messagebox.showerror("输出路径无效", str(exc), parent=self.root)
             return
-        degrees = {"90° 顺时针": 90, "90° 逆时针": 270, "180°": 180}[self.rotation_degrees_var.get()]
+        changes = dict(self.rotation_angles)
 
         def work(report):
-            data, page_count = rotate_pdf_pages(input_path, expression, degrees, report)
+            data, page_count = rotate_pdf_pages(input_path, "all", changes, report)
             saved = save_validated_pdf(data, output, page_count, [input_path])
             report("输出文件已重新打开并通过校验。", 100)
             return saved
@@ -427,7 +576,7 @@ class PdfTool:
             if kind == "error":
                 messagebox.showerror("旋转失败", result, parent=self.root)
             else:
-                messagebox.showinfo("旋转完成", f"已旋转 {expression} 页，旋转角度 {degrees}°。\n输出文件已重新打开并通过校验：\n{result}", parent=self.root)
+                messagebox.showinfo("旋转完成", f"已应用 {len(changes)} 页的独立旋转设置。\n输出文件已重新打开并通过校验：\n{result}", parent=self.root)
 
         self._run_background("正在旋转 PDF 页面…", work, done)
 

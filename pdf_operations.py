@@ -247,22 +247,31 @@ def replace_selected_pages(
 def rotate_pdf_pages(
     input_path: str | Path,
     page_expression: str,
-    degrees: int,
+    degrees: int | dict[int, int],
     progress: ProgressCallback | None = None,
 ) -> tuple[bytes, int]:
     """Rotate selected pages clockwise by 90, 180, or 270 degrees."""
     _require_pypdf()
-    if degrees not in (90, 180, 270):
-        raise ValueError("旋转角度只能是 90、180 或 270 度。")
     reader = open_pdf(input_path)
     page_count = len(reader.pages)
-    selected = set(parse_page_selection(page_expression, page_count))
+    if isinstance(degrees, dict):
+        rotations = {int(index): int(angle) % 360 for index, angle in degrees.items() if int(angle) % 360}
+        if any(index < 0 or index >= page_count for index in rotations):
+            raise ValueError("旋转页面索引超出 PDF 页数范围。")
+        if any(angle not in (90, 180, 270) for angle in rotations.values()):
+            raise ValueError("每页旋转角度只能是 90、180 或 270 度。")
+        selected = set(rotations)
+    else:
+        if degrees not in (90, 180, 270):
+            raise ValueError("旋转角度只能是 90、180 或 270 度。")
+        selected = set(parse_page_selection(page_expression, page_count))
+        rotations = {index: degrees for index in selected}
     if not selected:
         raise ValueError("请至少选择一个要旋转的页面。")
     writer = PdfWriter()
     for index, page in enumerate(reader.pages):
-        if index in selected:
-            page.rotate(degrees)
+        if index in rotations:
+            page.rotate(rotations[index])
         writer.add_page(page)
         if progress and (index == page_count - 1 or index % 25 == 0):
             progress(f"正在旋转第 {index + 1}/{page_count} 页…", 10 + int((index + 1) * 75 / page_count))
