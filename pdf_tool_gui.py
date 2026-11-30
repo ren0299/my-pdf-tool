@@ -5,6 +5,7 @@ If tkinterdnd2 is unavailable, file selection still works through Browse buttons
 """
 
 from pathlib import Path
+import json
 import queue
 import threading
 import tkinter as tk
@@ -55,11 +56,14 @@ class PdfTool:
         notebook.pack(fill="both", expand=True, padx=14, pady=14)
         self.merge_tab = ttk.Frame(notebook, padding=14)
         self.replace_tab = ttk.Frame(notebook, padding=14)
+        self.batch_tab = ttk.Frame(notebook, padding=14)
         notebook.add(self.merge_tab, text="合并 PDF")
         notebook.add(self.replace_tab, text="替换页面")
+        notebook.add(self.batch_tab, text="批量与模板")
 
         self._build_merge_tab()
         self._build_replace_tab()
+        self._build_batch_tab()
         self._build_processing_status()
 
     def _build_processing_status(self) -> None:
@@ -183,6 +187,49 @@ class PdfTool:
         self.after_image.pack(fill="both", expand=True)
         self._preview_photo_refs = []
 
+    def _build_batch_tab(self) -> None:
+        tab = self.batch_tab
+        ttk.Label(tab, text="对多个原 PDF 重复应用同一套页面替换规则", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(tab, text="来源页码和目标页码均为 1 起始。每个文件单独校验；单份失败不会中止后续文件。", style="Hint.TLabel").pack(anchor="w", pady=(4, 10))
+        self.batch_originals = tk.Listbox(tab, height=10, selectmode=tk.EXTENDED)
+        self.batch_originals.pack(fill="both", expand=True)
+        self._enable_drop(self.batch_originals, self._add_batch_originals)
+        controls = ttk.Frame(tab)
+        controls.pack(fill="x", pady=6)
+        ttk.Button(controls, text="添加原 PDF…", command=self._browse_batch_originals).pack(side="left")
+        ttk.Button(controls, text="移除所选", command=self._remove_batch_originals).pack(side="left", padx=6)
+        ttk.Button(controls, text="清空", command=lambda: self.batch_originals.delete(0, tk.END)).pack(side="left")
+
+        rules = ttk.LabelFrame(tab, text="替换规则", padding=10)
+        rules.pack(fill="x", pady=6)
+        self.batch_target_var = tk.StringVar(value="7")
+        self.batch_source_var = tk.StringVar(value="all")
+        ttk.Label(rules, text="目标页码").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(rules, textvariable=self.batch_target_var, width=24).grid(row=0, column=1, sticky="w", padx=4, pady=4)
+        ttk.Label(rules, text="替换来源页码").grid(row=1, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(rules, textvariable=self.batch_source_var, width=24).grid(row=1, column=1, sticky="w", padx=4, pady=4)
+        ttk.Label(rules, text="来源文件按顺序添加；页码支持 all、1,3,5-7。", style="Hint.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", padx=4, pady=4)
+        self.batch_sources = tk.Listbox(rules, height=4, selectmode=tk.EXTENDED)
+        self.batch_sources.grid(row=0, column=2, rowspan=3, sticky="nsew", padx=(14, 4), pady=4)
+        self._enable_drop(self.batch_sources, self._add_batch_sources)
+        source_buttons = ttk.Frame(rules)
+        source_buttons.grid(row=0, column=3, rowspan=3, sticky="ns", padx=4)
+        ttk.Button(source_buttons, text="添加来源…", command=self._browse_batch_sources).pack(fill="x", pady=2)
+        ttk.Button(source_buttons, text="移除所选", command=self._remove_batch_sources).pack(fill="x", pady=2)
+        rules.columnconfigure(2, weight=1)
+
+        destination = ttk.Frame(tab)
+        destination.pack(fill="x", pady=6)
+        self.batch_output_var = tk.StringVar()
+        ttk.Label(destination, text="输出文件夹").pack(side="left")
+        ttk.Entry(destination, textvariable=self.batch_output_var).pack(side="left", fill="x", expand=True, padx=8)
+        ttk.Button(destination, text="选择…", command=self._browse_batch_output).pack(side="right")
+        footer = ttk.Frame(tab)
+        footer.pack(fill="x", pady=(8, 0))
+        ttk.Button(footer, text="保存规则模板…", command=self._save_template).pack(side="left")
+        ttk.Button(footer, text="载入规则模板…", command=self._load_template).pack(side="left", padx=6)
+        ttk.Button(footer, text="批量替换并校验", command=self._run_batch_replace).pack(side="right")
+
     def _file_row(self, parent: ttk.Frame, label: str, variable: tk.StringVar, command) -> None:
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=6)
@@ -248,6 +295,144 @@ class PdfTool:
     def _remove_replacement(self) -> None:
         for index in reversed(self.replacement_list.curselection()):
             self.replacement_list.delete(index)
+
+    def _browse_batch_originals(self) -> None:
+        self._add_batch_originals(filedialog.askopenfilenames(title="选择要批量处理的原 PDF", filetypes=[("PDF 文件", "*.pdf")]))
+
+    def _add_batch_originals(self, paths) -> None:
+        existing = set(self.batch_originals.get(0, tk.END))
+        for path in self._pdf_paths(paths):
+            if Path(path).is_file() and path not in existing:
+                self.batch_originals.insert(tk.END, path)
+                existing.add(path)
+
+    def _remove_batch_originals(self) -> None:
+        for index in reversed(self.batch_originals.curselection()):
+            self.batch_originals.delete(index)
+
+    def _browse_batch_sources(self) -> None:
+        self._add_batch_sources(filedialog.askopenfilenames(title="选择批量替换来源 PDF", filetypes=[("PDF 文件", "*.pdf")]))
+
+    def _add_batch_sources(self, paths) -> None:
+        existing = set(self.batch_sources.get(0, tk.END))
+        for path in self._pdf_paths(paths):
+            if Path(path).is_file() and path not in existing:
+                self.batch_sources.insert(tk.END, path)
+                existing.add(path)
+
+    def _remove_batch_sources(self) -> None:
+        for index in reversed(self.batch_sources.curselection()):
+            self.batch_sources.delete(index)
+
+    def _browse_batch_output(self) -> None:
+        path = filedialog.askdirectory(title="选择批量输出文件夹")
+        if path:
+            self.batch_output_var.set(path)
+
+    def _template_data(self):
+        sources = list(self.batch_sources.get(0, tk.END))
+        if not sources:
+            raise ValueError("请至少添加一个替换来源 PDF。")
+        target = self.batch_target_var.get().strip()
+        source_pages = self.batch_source_var.get().strip()
+        parse_page_selection(target)
+        parse_page_selection(source_pages) if source_pages.lower() != "all" else None
+        return {"version": 1, "target_pages": target, "source_pages": source_pages, "sources": sources}
+
+    def _save_template(self) -> None:
+        try:
+            template = self._template_data()
+        except Exception as exc:
+            messagebox.showerror("无法保存模板", str(exc), parent=self.root)
+            return
+        path = filedialog.asksaveasfilename(title="保存替换规则模板", defaultextension=".json", initialfile="pdf-replacement-template.json", filetypes=[("JSON 模板", "*.json")])
+        if not path:
+            return
+        try:
+            Path(path).write_text(json.dumps(template, ensure_ascii=False, indent=2), encoding="utf-8")
+            messagebox.showinfo("模板已保存", f"已保存处理规则和来源文件路径：\n{path}", parent=self.root)
+        except OSError as exc:
+            messagebox.showerror("保存失败", str(exc), parent=self.root)
+
+    def _load_template(self) -> None:
+        path = filedialog.askopenfilename(title="载入替换规则模板", filetypes=[("JSON 模板", "*.json")])
+        if not path:
+            return
+        try:
+            template = json.loads(Path(path).read_text(encoding="utf-8"))
+            if template.get("version") != 1 or not isinstance(template.get("sources"), list):
+                raise ValueError("模板格式或版本不受支持。")
+            parse_page_selection(str(template["target_pages"]))
+            source_pages = str(template["source_pages"])
+            if source_pages.lower() != "all":
+                parse_page_selection(source_pages)
+            if not template["sources"] or not all(isinstance(item, str) for item in template["sources"]):
+                raise ValueError("模板缺少有效的来源 PDF 路径。")
+            self.batch_target_var.set(str(template["target_pages"]))
+            self.batch_source_var.set(source_pages)
+            self.batch_sources.delete(0, tk.END)
+            for source in template["sources"]:
+                self.batch_sources.insert(tk.END, source)
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            messagebox.showerror("载入模板失败", str(exc), parent=self.root)
+
+    def _run_batch_replace(self) -> None:
+        if not self._require_pypdf():
+            return
+        originals = list(self.batch_originals.get(0, tk.END))
+        if not originals:
+            messagebox.showwarning("请选择文件", "请添加至少一个原 PDF。", parent=self.root)
+            return
+        try:
+            template = self._template_data()
+            output_dir = Path(self.batch_output_var.get().strip()).expanduser().resolve()
+            if not output_dir.is_dir():
+                raise ValueError("请选择一个已存在的输出文件夹。")
+            all_inputs = {Path(path).resolve() for path in originals + template["sources"]}
+            outputs = []
+            counts = {}
+            for original in originals:
+                stem = Path(original).stem
+                counts[stem.lower()] = counts.get(stem.lower(), 0) + 1
+                suffix = f"_{counts[stem.lower()]}" if counts[stem.lower()] > 1 else ""
+                output = output_dir / f"{stem}{suffix}_replaced.pdf"
+                if output.resolve() in all_inputs:
+                    raise ValueError(f"输出文件会覆盖输入 PDF，请更换输出文件夹：\n{output}")
+                outputs.append(output)
+        except Exception as exc:
+            messagebox.showerror("批量设置无效", str(exc), parent=self.root)
+            return
+
+        def work(report):
+            successes, failures = [], []
+            total = len(originals)
+            for index, (original, output) in enumerate(zip(originals, outputs), start=1):
+                def inner_progress(message, percent):
+                    overall = int(((index - 1) + percent / 100) * 95 / total)
+                    report(f"文件 {index}/{total}：{message}", overall)
+                try:
+                    data, pages, replacements = replace_selected_pages(
+                        original, [(source, template["source_pages"]) for source in template["sources"]],
+                        template["target_pages"], inner_progress,
+                    )
+                    saved = save_validated_pdf(data, output, pages, [original, *template["sources"]])
+                    successes.append((str(saved), pages, replacements))
+                except Exception as exc:
+                    failures.append((original, str(exc)))
+                report(f"已处理 {index}/{total} 个文件", int(index * 100 / total))
+            return successes, failures
+
+        def done(kind, result):
+            if kind == "error":
+                messagebox.showerror("批量处理失败", result, parent=self.root)
+                return
+            successes, failures = result
+            lines = [f"成功：{len(successes)}，失败：{len(failures)}"]
+            lines.extend(f"✓ {path}（{pages} 页；插入 {count} 页）" for path, pages, count in successes)
+            lines.extend(f"✗ {path}\n  {error}" for path, error in failures)
+            messagebox.showinfo("批量处理完成", "\n".join(lines), parent=self.root)
+
+        self._run_background("正在批量处理 PDF…", work, done)
 
     def _require_pypdf(self) -> bool:
         if PdfReader is None:
