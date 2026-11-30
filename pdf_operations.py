@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 from io import BytesIO
 import os
 from pathlib import Path
 import tempfile
 from typing import Callable, Iterable
+import zlib
+
+from PIL import Image
 
 try:
     from pypdf import PdfReader, PdfWriter
+    from pypdf._page import PageObject
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 except ImportError:
     PdfReader = PdfWriter = None
 
@@ -88,6 +94,49 @@ def validate_pdf_file(path: str | Path, expected_pages: int) -> None:
         if width <= 0 or height <= 0:
             raise ValueError(f"输出 PDF 第 {page_number} 页的页面尺寸无效。")
         page.get_contents()
+
+
+def _merge_png_overlay(writer, page, data: str) -> None:
+    """Merge a transparent PNG layer onto a PDF page as an alpha-masked image."""
+    encoded = data.split(",", 1)[1] if "," in data else data
+    rgba = Image.open(BytesIO(base64.b64decode(encoded, validate=True))).convert("RGBA")
+    rgb = rgba.convert("RGB")
+    alpha = rgba.getchannel("A")
+    width, height = rgba.size
+
+    mask = DecodedStreamObject()
+    mask.set_data(zlib.compress(alpha.tobytes()))
+    mask.update({
+        NameObject("/Type"): NameObject("/XObject"),
+        NameObject("/Subtype"): NameObject("/Image"),
+        NameObject("/Width"): NumberObject(width),
+        NameObject("/Height"): NumberObject(height),
+        NameObject("/ColorSpace"): NameObject("/DeviceGray"),
+        NameObject("/BitsPerComponent"): NumberObject(8),
+        NameObject("/Filter"): NameObject("/FlateDecode"),
+    })
+    image = DecodedStreamObject()
+    image.set_data(zlib.compress(rgb.tobytes()))
+    image.update({
+        NameObject("/Type"): NameObject("/XObject"),
+        NameObject("/Subtype"): NameObject("/Image"),
+        NameObject("/Width"): NumberObject(width),
+        NameObject("/Height"): NumberObject(height),
+        NameObject("/ColorSpace"): NameObject("/DeviceRGB"),
+        NameObject("/BitsPerComponent"): NumberObject(8),
+        NameObject("/Filter"): NameObject("/FlateDecode"),
+        NameObject("/SMask"): writer._add_object(mask),
+    })
+
+    page_width = float(page.mediabox.width)
+    page_height = float(page.mediabox.height)
+    overlay_page = PageObject.create_blank_page(None, page_width, page_height)
+    xobjects = DictionaryObject({NameObject("/OverlayImage"): writer._add_object(image)})
+    overlay_page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): xobjects})
+    content = DecodedStreamObject()
+    content.set_data(f"q {page_width} 0 0 {page_height} 0 0 cm /OverlayImage Do Q".encode("ascii"))
+    overlay_page[NameObject("/Contents")] = writer._add_object(content)
+    page.merge_page(overlay_page)
 
 
 def save_validated_pdf(
@@ -175,7 +224,15 @@ def assemble_workspace(payloads: Iterable[bytes], page_specs: list[dict]) -> tup
         page = copy.copy(source.pages[page_index])
         if rotation:
             page.rotate(rotation)
-        writer.add_page(page)
+        if page.rotation:
+            page.transfer_rotation_to_content()
+        output_page = writer.add_page(page)
+        overlay = str(spec.get("overlay", ""))
+        if overlay:
+            try:
+                _merge_png_overlay(writer, output_page, overlay)
+            except Exception as exc:
+                raise ValueError(f"第 {len(writer.pages)} 页的文字或签名图层无效：{exc}") from exc
 
     _copy_metadata(writer, sources[0])
     data = _to_bytes(writer)

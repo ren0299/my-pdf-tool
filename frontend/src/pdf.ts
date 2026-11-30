@@ -45,14 +45,19 @@ export async function drawPdfPage(
   pdf: PDFDocumentProxy,
   pageNumber: number,
   canvas: HTMLCanvasElement,
-): Promise<void> {
+  rotation = 0,
+  maxWidth = 240,
+): Promise<{ scale: number }> {
   const page = await pdf.getPage(pageNumber);
-  const base = page.getViewport({ scale: 1 });
-  const viewport = page.getViewport({ scale: Math.min(1.15, 240 / base.width) });
+  const pageRotation = ((page.rotate + rotation) % 360 + 360) % 360;
+  const base = page.getViewport({ scale: 1, rotation: pageRotation });
+  const scale = Math.min(1.8, maxWidth / base.width);
+  const viewport = page.getViewport({ scale, rotation: pageRotation });
   const context = canvas.getContext("2d");
-  if (!context) return;
+  if (!context) return { scale };
   canvas.width = Math.round(viewport.width);
   canvas.height = Math.round(viewport.height);
   await page.render({ canvas, canvasContext: context, viewport }).promise;
+  return { scale };
 }
 

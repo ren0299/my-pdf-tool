@@ -251,6 +251,28 @@ const english: Record<string, string> = {
   "正在读取替换来源 PDF…": "Reading replacement source PDF…",
   "已加载替换来源 {name}，未将其页面追加到工作区。": "Loaded replacement source {name}; its pages were not appended to the workspace.",
   "用已导入 PDF 中的页面替换当前选中页面。": "Replace selected pages with pages from imported PDFs.",
+  "旋转": "Rotate",
+  "添加文字": "Add text",
+  "签名": "Signature",
+  "文字内容": "Text",
+  "输入要放到 PDF 上的文字": "Type text to place on the PDF",
+  "字号": "Font size",
+  "颜色": "Color",
+  "笔迹颜色": "Ink color",
+  "撤销笔画": "Undo stroke",
+  "清除签名": "Clear signature",
+  "点击页面放置文字": "Click the page to place text",
+  "点击页面放置签名": "Click the page to place signature",
+  "选择文字或签名，再点页面确定放置位置。": "Choose text or signature, then click the page to place it.",
+  "撤销页面上最后一个文字或签名": "Remove the last text or signature on this page",
+  "请先输入要添加的文字。": "Enter text before placing it.",
+  "请先在签名板上绘制签名。": "Draw a signature on the pad before placing it.",
+  "文字已添加到页面。": "Text added to the page.",
+  "签名已添加到页面。": "Signature added to the page.",
+  "选择一个页面查看放大预览。": "Select a page to view its enlarged preview.",
+  "第 {page} 页预览": "Preview page {page}",
+  "{count} 个元素": "{count} items",
+  "第 {page} 页的文字或签名图层无效：{error}": "The text or signature layer on page {page} is invalid: {error}",
 };
 
 export function translate(language: Language, source: string): string {
@@ -272,5 +294,7 @@ export function translateServerError(language: Language, source: string): string
   if (normalized.startsWith("PDF 已加密")) return "Encrypted PDFs are not supported yet.";
   if (normalized.startsWith("输出 PDF 页数校验失败：")) return normalized.replace("输出 PDF 页数校验失败：预期", "Output page-count validation failed: expected").replace("页，实际为", " pages; got").replace("页。", " pages.");
   if (normalized.startsWith("输出 PDF 第 ")) return normalized.replace("输出 PDF 第 ", "Output page ").replace(" 页的页面尺寸无效。", " has invalid dimensions.");
+  const overlayError = normalized.match(/^第 (\d+) 页的文字或签名图层无效：(.*)$/);
+  if (overlayError) return `The text or signature layer on page ${overlayError[1]} is invalid: ${overlayError[2]}`;
   return source;
 }
