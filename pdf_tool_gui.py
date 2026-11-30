@@ -5,6 +5,8 @@ If tkinterdnd2 is unavailable, file selection still works through Browse buttons
 """
 
 from pathlib import Path
+import queue
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -52,6 +54,55 @@ class PdfTool:
 
         self._build_merge_tab()
         self._build_replace_tab()
+        self._build_processing_status()
+
+    def _build_processing_status(self) -> None:
+        self._events = queue.Queue()
+        self._busy = False
+        bar = ttk.Frame(self.root, padding=(14, 0, 14, 10))
+        bar.pack(fill="x")
+        self.status_var = tk.StringVar(value="就绪")
+        ttk.Label(bar, textvariable=self.status_var).pack(side="left", fill="x", expand=True)
+        self.progress = ttk.Progressbar(bar, mode="determinate", maximum=100, length=220)
+        self.progress.pack(side="right")
+
+    def _run_background(self, title: str, work, done) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self.progress["value"] = 0
+        self.status_var.set(title)
+
+        def report(message: str, percent: int) -> None:
+            self._events.put(("progress", message, percent))
+
+        def worker() -> None:
+            try:
+                result = work(report)
+                self._events.put(("done", result, None))
+            except Exception as exc:
+                self._events.put(("error", str(exc), None))
+
+        threading.Thread(target=worker, daemon=True, name="pdf-processing").start()
+
+        def poll() -> None:
+            try:
+                while True:
+                    kind, value, percent = self._events.get_nowait()
+                    if kind == "progress":
+                        self.status_var.set(value)
+                        self.progress["value"] = percent
+                    else:
+                        self._busy = False
+                        self.progress["value"] = 100 if kind == "done" else 0
+                        self.status_var.set("处理完成" if kind == "done" else "处理失败")
+                        done(kind, value)
+            except queue.Empty:
+                pass
+            if self._busy:
+                self.root.after(100, poll)
+
+        self.root.after(100, poll)
 
     def _build_merge_tab(self) -> None:
         tab = self.merge_tab
@@ -188,16 +239,24 @@ class PdfTool:
             return
         try:
             self._check_output_path(output, paths)
-            data, page_count = merge_pdfs(paths)
-            saved_path = save_validated_pdf(data, output, page_count, paths)
-            messagebox.showinfo(
-                "完成",
-                f"已合并 {len(paths)} 个 PDF，共 {page_count} 页。\n"
-                f"输出文件已重新打开并通过校验：\n{saved_path}",
-                parent=self.root,
-            )
         except Exception as exc:
             messagebox.showerror("合并失败", str(exc), parent=self.root)
+            return
+
+        def work(report):
+            data, page_count = merge_pdfs(paths, report)
+            saved_path = save_validated_pdf(data, output, page_count, paths)
+            report("输出文件已重新打开并通过校验。", 100)
+            return page_count, saved_path
+
+        def done(kind, result):
+            if kind == "error":
+                messagebox.showerror("合并失败", result, parent=self.root)
+            else:
+                page_count, saved_path = result
+                messagebox.showinfo("完成", f"已合并 {len(paths)} 个 PDF，共 {page_count} 页。\n输出文件已重新打开并通过校验：\n{saved_path}", parent=self.root)
+
+        self._run_background("正在合并 PDF…", work, done)
 
     def _parse_range(self, value: str):
         value = value.strip()
@@ -229,20 +288,28 @@ class PdfTool:
         try:
             self._check_output_path(output, (original_path, replacement_path))
             start, end = self._parse_range(self.pages_var.get())
+        except Exception as exc:
+            messagebox.showerror("替换失败", str(exc), parent=self.root)
+            return
+
+        def work(report):
             data, page_count, replacement_count = replace_page_range(
-                original_path, replacement_path, start + 1, end
+                original_path, replacement_path, start + 1, end, report
             )
             saved_path = save_validated_pdf(
                 data, output, page_count, (original_path, replacement_path)
             )
-            messagebox.showinfo(
-                "完成",
-                f"已替换原 PDF 第 {start + 1}–{end} 页，使用了 {replacement_count} 页。\n"
-                f"输出文件共 {page_count} 页，已重新打开并通过校验：\n{saved_path}",
-                parent=self.root,
-            )
-        except Exception as exc:
-            messagebox.showerror("替换失败", str(exc), parent=self.root)
+            report("输出文件已重新打开并通过校验。", 100)
+            return page_count, replacement_count, saved_path
+
+        def done(kind, result):
+            if kind == "error":
+                messagebox.showerror("替换失败", result, parent=self.root)
+            else:
+                page_count, replacement_count, saved_path = result
+                messagebox.showinfo("完成", f"已替换原 PDF 第 {start + 1}–{end} 页，使用了 {replacement_count} 页。\n输出文件共 {page_count} 页，已重新打开并通过校验：\n{saved_path}", parent=self.root)
+
+        self._run_background("正在替换页面…", work, done)
 
 
 def main() -> None:
