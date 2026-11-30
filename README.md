@@ -10,6 +10,7 @@
 - **本地处理：** 文件由本机读取和保存，不会上传到网络服务。
 - **输出校验：** 保存前会重新打开临时 PDF，检查页数、页面尺寸和页面树；校验通过后才写入目标文件。
 - **后台处理与进度：** 合并和替换在后台线程运行，界面显示处理阶段和进度，完成或失败时给出结果提示。
+- **替换前后预览：** 可按当前替换页码预览原 PDF 页面和生成结果中的对应页面；使用 `pypdfium2` 与 `Pillow` 本地渲染。
 
 ## 环境要求
 
@@ -17,11 +18,12 @@
 - Tkinter（多数 Windows Python 安装已包含）
 - `pypdf`
 - `tkinterdnd2`（可选；不安装时仍可通过文件选择按钮使用）
+- `pypdfium2` 和 `Pillow`（可选；用于页面预览）
 
 安装依赖：
 
 ```bash
-python -m pip install pypdf tkinterdnd2
+python -m pip install pypdf tkinterdnd2 pypdfium2 Pillow
 ```
 
 ## 启动桌面界面

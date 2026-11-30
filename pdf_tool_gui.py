@@ -11,6 +11,12 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from pdf_operations import merge_pdfs, replace_page_range, save_validated_pdf
+from pdf_preview import render_page
+
+try:
+    from PIL import ImageTk
+except ImportError:
+    ImageTk = None
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -31,8 +37,8 @@ class PdfTool:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title("PDF 合并与页面替换")
-        root.geometry("760x600")
-        root.minsize(650, 500)
+        root.geometry("1024x760")
+        root.minsize(820, 640)
 
         style = ttk.Style(root)
         style.configure("Hint.TLabel", foreground="#555555")
@@ -149,7 +155,22 @@ class PdfTool:
             style="Hint.TLabel",
             justify="left",
         ).pack(anchor="w", pady=(4, 20))
-        ttk.Button(tab, text="替换并另存为…", command=self._replace).pack(anchor="e")
+        actions = ttk.Frame(tab)
+        actions.pack(fill="x", pady=(0, 8))
+        ttk.Button(actions, text="预览替换效果", command=self._preview_replacement).pack(side="left")
+        ttk.Button(actions, text="替换并另存为…", command=self._replace).pack(side="right")
+
+        previews = ttk.Frame(tab)
+        previews.pack(fill="both", expand=True)
+        self.before_preview = ttk.LabelFrame(previews, text="替换前（原 PDF）", padding=6)
+        self.after_preview = ttk.LabelFrame(previews, text="替换后（结果 PDF）", padding=6)
+        self.before_preview.pack(side="left", fill="both", expand=True, padx=(0, 5))
+        self.after_preview.pack(side="left", fill="both", expand=True, padx=(5, 0))
+        self.before_image = ttk.Label(self.before_preview, text="选择文件后点击“预览替换效果”")
+        self.after_image = ttk.Label(self.after_preview, text="预览将在此显示")
+        self.before_image.pack(fill="both", expand=True)
+        self.after_image.pack(fill="both", expand=True)
+        self._preview_photo_refs = []
 
     def _file_row(self, parent: ttk.Frame, label: str, variable: tk.StringVar, command) -> None:
         row = ttk.Frame(parent)
@@ -310,6 +331,42 @@ class PdfTool:
                 messagebox.showinfo("完成", f"已替换原 PDF 第 {start + 1}–{end} 页，使用了 {replacement_count} 页。\n输出文件共 {page_count} 页，已重新打开并通过校验：\n{saved_path}", parent=self.root)
 
         self._run_background("正在替换页面…", work, done)
+
+    def _preview_replacement(self) -> None:
+        if not self._require_pypdf():
+            return
+        if ImageTk is None:
+            messagebox.showerror("缺少依赖", "页面预览需要 Pillow 和 pypdfium2：\npython -m pip install Pillow pypdfium2", parent=self.root)
+            return
+        original_path = self.original_var.get().strip()
+        replacement_path = self.replacement_var.get().strip()
+        if not original_path or not replacement_path:
+            messagebox.showwarning("请选择文件", "请先指定原 PDF 和替换用 PDF。", parent=self.root)
+            return
+        try:
+            start, end = self._parse_range(self.pages_var.get())
+        except Exception as exc:
+            messagebox.showerror("预览失败", str(exc), parent=self.root)
+            return
+
+        def work(report):
+            report("正在生成预览 PDF…", 15)
+            data, _, _ = replace_page_range(original_path, replacement_path, start + 1, end, report)
+            report("正在渲染替换前页面…", 92)
+            before = render_page(original_path, start + 1)
+            report("正在渲染替换后页面…", 97)
+            after = render_page(data, start + 1)
+            return before, after
+
+        def done(kind, result):
+            if kind == "error":
+                messagebox.showerror("预览失败", result, parent=self.root)
+                return
+            self._preview_photo_refs = [ImageTk.PhotoImage(image) for image in result]
+            self.before_image.configure(image=self._preview_photo_refs[0], text="")
+            self.after_image.configure(image=self._preview_photo_refs[1], text="")
+
+        self._run_background("正在生成替换预览…", work, done)
 
 
 def main() -> None:
