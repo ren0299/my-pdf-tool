@@ -242,3 +242,35 @@ def replace_selected_pages(
     if progress:
         progress("替换结果检查通过。", 94)
     return data, expected_pages, replacement_count
+
+
+def rotate_pdf_pages(
+    input_path: str | Path,
+    page_expression: str,
+    degrees: int,
+    progress: ProgressCallback | None = None,
+) -> tuple[bytes, int]:
+    """Rotate selected pages clockwise by 90, 180, or 270 degrees."""
+    _require_pypdf()
+    if degrees not in (90, 180, 270):
+        raise ValueError("旋转角度只能是 90、180 或 270 度。")
+    reader = open_pdf(input_path)
+    page_count = len(reader.pages)
+    selected = set(parse_page_selection(page_expression, page_count))
+    if not selected:
+        raise ValueError("请至少选择一个要旋转的页面。")
+    writer = PdfWriter()
+    for index, page in enumerate(reader.pages):
+        if index in selected:
+            page.rotate(degrees)
+        writer.add_page(page)
+        if progress and (index == page_count - 1 or index % 25 == 0):
+            progress(f"正在旋转第 {index + 1}/{page_count} 页…", 10 + int((index + 1) * 75 / page_count))
+    _copy_metadata(writer, reader)
+    if progress:
+        progress("正在检查旋转结果…", 88)
+    data = _to_bytes(writer)
+    validate_pdf_bytes(data, page_count)
+    if progress:
+        progress("旋转结果检查通过。", 94)
+    return data, page_count

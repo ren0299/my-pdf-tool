@@ -6,12 +6,13 @@ If tkinterdnd2 is unavailable, file selection still works through Browse buttons
 
 from pathlib import Path
 import json
+import math
 import queue
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from pdf_operations import merge_pdfs, parse_page_selection, replace_selected_pages, save_validated_pdf
+from pdf_operations import merge_pdfs, parse_page_selection, replace_selected_pages, rotate_pdf_pages, save_validated_pdf
 from pdf_preview import render_page
 
 try:
@@ -57,13 +58,16 @@ class PdfTool:
         self.merge_tab = ttk.Frame(notebook, padding=14)
         self.replace_tab = ttk.Frame(notebook, padding=14)
         self.batch_tab = ttk.Frame(notebook, padding=14)
+        self.rotate_tab = ttk.Frame(notebook, padding=14)
         notebook.add(self.merge_tab, text="合并 PDF")
         notebook.add(self.replace_tab, text="替换页面")
         notebook.add(self.batch_tab, text="批量与模板")
+        notebook.add(self.rotate_tab, text="旋转页面")
 
         self._build_merge_tab()
         self._build_replace_tab()
         self._build_batch_tab()
+        self._build_rotate_tab()
         self._build_processing_status()
 
     def _build_processing_status(self) -> None:
@@ -153,6 +157,7 @@ class PdfTool:
         self.source_pages_var = tk.StringVar(value="all")
         ttk.Label(source_controls, text="各来源页码").pack(side="left", padx=(16, 4))
         ttk.Entry(source_controls, textvariable=self.source_pages_var, width=18).pack(side="left")
+        ttk.Button(source_controls, text="缩略图选择…", command=self._pick_source_thumbnails).pack(side="right")
         ttk.Label(source_controls, text="例如 all 或 1,3,5-7（应用到每个来源）", style="Hint.TLabel").pack(side="left", padx=8)
 
         page_row = ttk.Frame(tab)
@@ -161,6 +166,7 @@ class PdfTool:
         self.pages_var = tk.StringVar(value="7")
         page_entry = ttk.Entry(page_row, textvariable=self.pages_var, width=18)
         page_entry.pack(side="left", padx=(12, 8))
+        ttk.Button(page_row, text="缩略图选择…", command=self._pick_target_thumbnails).pack(side="right")
         ttk.Label(page_row, text="例如：7、2,5,8-10（页码从 1 开始）", style="Hint.TLabel").pack(side="left")
 
         ttk.Label(
@@ -229,6 +235,201 @@ class PdfTool:
         ttk.Button(footer, text="保存规则模板…", command=self._save_template).pack(side="left")
         ttk.Button(footer, text="载入规则模板…", command=self._load_template).pack(side="left", padx=6)
         ttk.Button(footer, text="批量替换并校验", command=self._run_batch_replace).pack(side="right")
+
+    def _build_rotate_tab(self) -> None:
+        tab = self.rotate_tab
+        ttk.Label(tab, text="旋转 PDF 页面", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(tab, text="选择一个页面、多个不连续页面或全部页面；原文件不会被覆盖。", style="Hint.TLabel").pack(anchor="w", pady=(4, 14))
+        self.rotate_input_var = tk.StringVar()
+        self._file_row(tab, "原 PDF", self.rotate_input_var, self._browse_rotate_input)
+        row = ttk.Frame(tab)
+        row.pack(fill="x", pady=12)
+        ttk.Label(row, text="页码").pack(side="left")
+        self.rotate_pages_var = tk.StringVar(value="all")
+        ttk.Entry(row, textvariable=self.rotate_pages_var, width=28).pack(side="left", padx=10)
+        ttk.Label(row, text="all 或 2、2,5,8-10（从 1 开始）", style="Hint.TLabel").pack(side="left")
+        ttk.Button(row, text="缩略图选择…", command=self._pick_rotation_thumbnails).pack(side="right")
+        rotation = ttk.Frame(tab)
+        rotation.pack(anchor="w", pady=8)
+        ttk.Label(rotation, text="旋转方向").pack(side="left")
+        self.rotation_degrees_var = tk.StringVar(value="90° 顺时针")
+        ttk.Combobox(rotation, textvariable=self.rotation_degrees_var, values=("90° 顺时针", "90° 逆时针", "180°"), state="readonly", width=16).pack(side="left", padx=10)
+        ttk.Button(tab, text="旋转所选页面并另存为…", command=self._rotate_pages).pack(anchor="e", pady=12)
+        ttk.Label(tab, text="例如，页码输入 4 会单独旋转第 4 页；输入 1,3-6 可批量旋转；输入 all 可旋转整份 PDF。处理期间可查看底部进度。", style="Hint.TLabel", wraplength=800, justify="left").pack(anchor="w", pady=20)
+
+    def _browse_rotate_input(self) -> None:
+        path = filedialog.askopenfilename(title="选择要旋转的 PDF", filetypes=[("PDF 文件", "*.pdf")])
+        if path:
+            self.rotate_input_var.set(path)
+
+    def _pick_target_thumbnails(self) -> None:
+        self._open_thumbnail_picker(self.original_var.get().strip(), self.pages_var.get(), self.pages_var.set)
+
+    def _pick_source_thumbnails(self) -> None:
+        paths = self.replacement_list.get(0, tk.END)
+        self._open_thumbnail_picker(paths[0] if paths else "", self.source_pages_var.get(), self.source_pages_var.set)
+
+    def _pick_rotation_thumbnails(self) -> None:
+        self._open_thumbnail_picker(self.rotate_input_var.get().strip(), self.rotate_pages_var.get(), self.rotate_pages_var.set)
+
+    def _open_thumbnail_picker(self, path: str, initial: str, on_apply) -> None:
+        if not path or not Path(path).is_file():
+            messagebox.showwarning("请选择 PDF", "请先选择一个有效的 PDF 文件。", parent=self.root)
+            return
+        if ImageTk is None:
+            messagebox.showerror("缺少依赖", "缩略图需要 Pillow 和 pypdfium2。", parent=self.root)
+            return
+        try:
+            page_count = len(self._reader(path).pages)
+        except Exception as exc:
+            messagebox.showerror("无法读取 PDF", str(exc), parent=self.root)
+            return
+        try:
+            selected = set(parse_page_selection(initial, page_count))
+        except Exception:
+            selected = set()
+
+        window = tk.Toplevel(self.root)
+        window.title(f"页面缩略图：{Path(path).name}")
+        window.geometry("820x650")
+        image_queue = queue.Queue()
+        state = {"group": 0, "selected": selected, "loading": False, "photos": []}
+        toolbar = ttk.Frame(window, padding=8)
+        toolbar.pack(fill="x")
+        info = tk.StringVar()
+        ttk.Label(toolbar, textvariable=info).pack(side="left", fill="x", expand=True)
+        container = ttk.Frame(window)
+        container.pack(fill="both", expand=True)
+        canvas = tk.Canvas(container, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+        gallery = ttk.Frame(canvas)
+        gallery.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=gallery, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        buttons = {}
+
+        def toggle(index):
+            if index in state["selected"]:
+                state["selected"].remove(index)
+            else:
+                state["selected"].add(index)
+            buttons[index].configure(relief="sunken" if index in state["selected"] else "raised", text=f"第 {index + 1} 页" + (" ✓" if index in state["selected"] else ""))
+
+        def render_group():
+            if state["loading"]:
+                return
+            state["loading"] = True
+            state["photos"].clear()
+            buttons.clear()
+            for child in gallery.winfo_children():
+                child.destroy()
+            first = state["group"] * 24
+            last = min(first + 24, page_count)
+            info.set(f"页面 {first + 1}–{last} / {page_count}；点击缩略图选择")
+
+            def render_worker():
+                try:
+                    for number in range(first, last):
+                        image_queue.put(("image", number, render_page(path, number + 1, max_width=150)))
+                    image_queue.put(("complete", None, None))
+                except Exception as exc:
+                    image_queue.put(("error", None, str(exc)))
+            threading.Thread(target=render_worker, daemon=True, name="pdf-thumbnails").start()
+
+        def poll_images():
+            try:
+                while True:
+                    kind, number, value = image_queue.get_nowait()
+                    if kind == "image":
+                        photo = ImageTk.PhotoImage(value)
+                        state["photos"].append(photo)
+                        button = tk.Button(gallery, image=photo, compound="top", text=f"第 {number + 1} 页" + (" ✓" if number in state["selected"] else ""), relief="sunken" if number in state["selected"] else "raised", command=lambda i=number: toggle(i))
+                        button.grid(row=(number % 24) // 4, column=number % 4, padx=8, pady=8)
+                        buttons[number] = button
+                    elif kind == "error":
+                        state["loading"] = False
+                        info.set(f"缩略图生成失败：{value}")
+                    else:
+                        state["loading"] = False
+            except queue.Empty:
+                pass
+            try:
+                if window.winfo_exists():
+                    window.after(60, poll_images)
+            except tk.TclError:
+                return
+
+        def change_group(delta):
+            target = state["group"] + delta
+            if 0 <= target < math.ceil(page_count / 24):
+                state["group"] = target
+                render_group()
+
+        nav = ttk.Frame(window, padding=8)
+        nav.pack(fill="x")
+        ttk.Button(nav, text="上一组", command=lambda: change_group(-1)).pack(side="left")
+        ttk.Button(nav, text="下一组", command=lambda: change_group(1)).pack(side="left", padx=6)
+
+        def apply_selection():
+            pages = sorted(number + 1 for number in state["selected"])
+            if not pages:
+                messagebox.showwarning("未选择页面", "请至少选择一个页面。", parent=window)
+                return
+            ranges = []
+            first = previous = pages[0]
+            for number in pages[1:]:
+                if number == previous + 1:
+                    previous = number
+                    continue
+                ranges.append(str(first) if first == previous else f"{first}-{previous}")
+                first = previous = number
+            ranges.append(str(first) if first == previous else f"{first}-{previous}")
+            on_apply(",".join(ranges))
+            window.destroy()
+
+        ttk.Button(nav, text="使用所选页面", command=apply_selection).pack(side="right")
+        window.after(60, poll_images)
+        render_group()
+
+    def _rotate_pages(self) -> None:
+        if not self._require_pypdf():
+            return
+        input_path = self.rotate_input_var.get().strip()
+        expression = self.rotate_pages_var.get().strip()
+        if not input_path:
+            messagebox.showwarning("请选择文件", "请指定要旋转的 PDF。", parent=self.root)
+            return
+        try:
+            parse_page_selection(expression)
+        except Exception as exc:
+            messagebox.showerror("页码无效", str(exc), parent=self.root)
+            return
+        suggested = f"{Path(input_path).stem}_rotated.pdf"
+        output = filedialog.asksaveasfilename(title="旋转后的文件保存为", defaultextension=".pdf", initialfile=suggested, filetypes=[("PDF 文件", "*.pdf")])
+        if not output:
+            return
+        try:
+            self._check_output_path(output, [input_path])
+        except Exception as exc:
+            messagebox.showerror("输出路径无效", str(exc), parent=self.root)
+            return
+        degrees = {"90° 顺时针": 90, "90° 逆时针": 270, "180°": 180}[self.rotation_degrees_var.get()]
+
+        def work(report):
+            data, page_count = rotate_pdf_pages(input_path, expression, degrees, report)
+            saved = save_validated_pdf(data, output, page_count, [input_path])
+            report("输出文件已重新打开并通过校验。", 100)
+            return saved
+
+        def done(kind, result):
+            if kind == "error":
+                messagebox.showerror("旋转失败", result, parent=self.root)
+            else:
+                messagebox.showinfo("旋转完成", f"已旋转 {expression} 页，旋转角度 {degrees}°。\n输出文件已重新打开并通过校验：\n{result}", parent=self.root)
+
+        self._run_background("正在旋转 PDF 页面…", work, done)
 
     def _file_row(self, parent: ttk.Frame, label: str, variable: tk.StringVar, command) -> None:
         row = ttk.Frame(parent)
