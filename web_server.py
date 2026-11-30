@@ -14,7 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 
-from pdf_operations import merge_pdfs, replace_selected_pages, rotate_pdf_pages
+from pdf_operations import assemble_workspace, merge_pdfs, replace_selected_pages, rotate_pdf_pages
 
 
 app = FastAPI(title="PDF Modify Tool", docs_url=None, redoc_url=None)
@@ -76,6 +76,22 @@ async def merge(files: list[UploadFile] = File(...)):
 
     try:
         return _response(await run_in_threadpool(process), "merged.pdf")
+    except Exception as exc:
+        raise _handle_pdf_error(exc) from exc
+
+
+@app.post("/api/workspace/compile")
+async def compile_workspace(files: list[UploadFile] = File(...), pages: str = Form(...)):
+    try:
+        payloads = []
+        for file in files:
+            _, content = await _read_pdf(file)
+            payloads.append(content)
+        page_specs = json.loads(pages)
+        if not isinstance(page_specs, list):
+            raise ValueError("工作区页面列表无效。")
+        data, _ = await run_in_threadpool(assemble_workspace, payloads, page_specs)
+        return _response(data, "pdf-workspace.pdf")
     except Exception as exc:
         raise _handle_pdf_error(exc) from exc
 

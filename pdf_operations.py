@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from io import BytesIO
 import os
 from pathlib import Path
@@ -146,6 +147,40 @@ def merge_pdfs(
     if progress:
         progress("合并结果检查通过。", 94)
     return data, expected_pages
+
+
+def assemble_workspace(payloads: Iterable[bytes], page_specs: list[dict]) -> tuple[bytes, int]:
+    """Compile an ordered workspace of source PDF pages into one validated PDF."""
+    _require_pypdf()
+    sources = [PdfReader(BytesIO(payload), strict=True) for payload in payloads]
+    if not sources:
+        raise ValueError("请先添加 PDF 文件。")
+    if any(reader.is_encrypted for reader in sources):
+        raise ValueError("暂不支持加密 PDF。")
+    if not page_specs:
+        raise ValueError("工作区至少需要一页。")
+
+    writer = PdfWriter()
+    for spec in page_specs:
+        source_index = int(spec["sourceIndex"])
+        page_index = int(spec["pageIndex"])
+        rotation = int(spec.get("rotation", 0)) % 360
+        if source_index < 0 or source_index >= len(sources):
+            raise ValueError("页面引用的来源文件无效。")
+        source = sources[source_index]
+        if page_index < 0 or page_index >= len(source.pages):
+            raise ValueError("页面引用的来源页码超出范围。")
+        if rotation not in (0, 90, 180, 270):
+            raise ValueError("页面旋转角度只能是 0、90、180 或 270 度。")
+        page = copy.copy(source.pages[page_index])
+        if rotation:
+            page.rotate(rotation)
+        writer.add_page(page)
+
+    _copy_metadata(writer, sources[0])
+    data = _to_bytes(writer)
+    validate_pdf_bytes(data, len(page_specs))
+    return data, len(page_specs)
 
 
 def replace_page_range(
