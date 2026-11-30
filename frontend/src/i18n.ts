@@ -183,6 +183,8 @@ const english: Record<string, string> = {
   "选择一个合并输入文件作为覆盖目标；如尚未添加，会自动加入列表。": "Choose a merge input to overwrite. It will be added to the list if needed.",
   "生成合并后的 PDF": "Prepare merged PDF",
   "请先选择替换目标 PDF。": "Choose a PDF to replace first.",
+  "打开导航菜单": "Open navigation menu",
+  "关闭导航菜单": "Close navigation menu",
 };
 
 export function translate(language: Language, source: string): string {

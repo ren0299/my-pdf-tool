@@ -165,6 +165,7 @@ function getDownloadName(response: Response, fallback: string): string {
 
 export default function App() {
   const [language, setLanguage] = useState<Language>(() => localStorage.getItem("pdf-workbench-language") === "zh" ? "zh" : "en");
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   useEffect(() => {
     localStorage.setItem("pdf-workbench-language", language);
     document.documentElement.lang = language === "en" ? "en" : "zh-CN";
@@ -184,6 +185,12 @@ export default function App() {
   useEffect(() => {
     if (!resultBlob) { setResultTool(null); setResultHandle(null); setResultTargetFile(null); }
   }, [resultBlob]);
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") setSidebarOpen(false); };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [sidebarOpen]);
   const [sources, setSources] = useState<File[]>([]);
   const [batchOriginals, setBatchOriginals] = useState<File[]>([]);
   const [batchSources, setBatchSources] = useState<File[]>([]);
@@ -429,15 +436,16 @@ export default function App() {
 
   return (
     <LanguageContext.Provider value={language}><div className="app-shell">
-      <aside className="sidebar">
+      {sidebarOpen && <button className="sidebar-overlay" aria-label={translate(language, "关闭导航菜单")} onClick={() => setSidebarOpen(false)} />}
+      <aside className={`sidebar ${sidebarOpen ? "sidebar-open" : ""}`}>
         <div className="brand"><div className="brand-mark">P</div><div><strong>{translate(language, "PDF 工作台")}</strong><small>{translate(language, "本地页面管理")}</small></div></div>
         <div className="nav-caption">{translate(language, "工具")}</div>
-        <nav>{navItems.map((item) => <button key={item.id} className={`nav-item ${tool === item.id ? "nav-item-active" : ""}`} onClick={() => { setTool(item.id); setError(""); }}><span className="nav-icon">{toolText[item.id].icon}</span>{item.label}{tool === item.id && <span className="nav-active-mark" />}</button>)}</nav>
-        <div className="sidebar-bottom"><div className="privacy-icon">◉</div><div><strong>{translate(language, "本机处理")}</strong><p>{translate(language, "文件只发送到此电脑上的本地服务。")}</p></div></div>
+        <nav>{navItems.map((item) => <button key={item.id} aria-current={tool === item.id ? "page" : undefined} className={`nav-item ${tool === item.id ? "nav-item-active" : ""}`} onClick={() => { setTool(item.id); setError(""); setSidebarOpen(false); }}><span className="nav-icon">{toolText[item.id].icon}</span>{item.label}{tool === item.id && <span className="nav-active-mark" />}</button>)}</nav>
+        <div className="sidebar-bottom"><div className="local-badge"><span />{translate(language, "本地工作区")}</div><div className="sidebar-privacy"><div className="privacy-icon">◉</div><div><strong>{translate(language, "本机处理")}</strong><p>{translate(language, "文件只发送到此电脑上的本地服务。")}</p></div></div></div>
       </aside>
 
       <main className="main-shell">
-        <header className="topbar"><div className="breadcrumbs"><span>{translate(language, "PDF 工具")}</span><b>/</b><strong>{selectedTool.title}</strong></div><div className="topbar-actions"><button className="button button-outline button-small" type="button" disabled={!replaceBackups.length || busy} onClick={() => void undoReplace()} title={replaceBackups.length ? translate(language, "恢复最近一次替换") : translate(language, "暂无可撤销的替换")}>↶ {translate(language, "撤销")}</button><button className="language-toggle" type="button" onClick={() => setLanguage(language === "en" ? "zh" : "en")} aria-label={translate(language, language === "en" ? "切换到中文" : "切换到英文")}>{language === "en" ? "中文" : "English"}</button><div className="local-badge"><span />{translate(language, "本地工作区")}</div></div></header>
+        <header className="topbar"><div className="topbar-title"><button className="menu-toggle" type="button" aria-label={translate(language, "打开导航菜单")} aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(true)}>☰</button><div className="breadcrumbs"><span>{translate(language, "PDF 工具")}</span><b>/</b><strong>{selectedTool.title}</strong></div></div><div className="topbar-actions"><button className="button button-outline button-small" type="button" disabled={!replaceBackups.length || busy} onClick={() => void undoReplace()} title={replaceBackups.length ? translate(language, "恢复最近一次替换") : translate(language, "暂无可撤销的替换")}>↶ {translate(language, "撤销")}</button><button className="language-toggle" type="button" onClick={() => setLanguage(language === "en" ? "zh" : "en")} aria-label={translate(language, language === "en" ? "切换到中文" : "切换到英文")}>{language === "en" ? "中文" : "English"}</button></div></header>
         <div className="work-area">
           <div className="page-heading"><div><div className="eyebrow">DOCUMENT WORKSPACE</div><h1>{selectedTool.title}</h1><p>{selectedTool.subtitle}</p></div><div className="heading-badge"><span className="heading-icon">{selectedTool.icon}</span><span>{translate(language, "无需上传到云端")}</span></div></div>
 
