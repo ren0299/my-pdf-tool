@@ -16,6 +16,7 @@ A local PDF page management app with a React/TypeScript interface and a Python p
 - **Text editing focus mode:** Add, move, resize, and style text boxes on the current PDF page. These annotations stay in the shared workspace and are included in PDF exports.
 - **Output validation:** Reopen generated PDFs and verify page count and page structure before download.
 - **Replace and Undo:** For page replacement, rotation, and merging, open the target PDF with the file picker to enable direct replacement. For merging, choose one of the input PDFs as the target. Original bytes are held in a session undo stack and can be restored after replacement. Save As remains available.
+- **New / Clear workspace:** A clean workspace clears immediately. Unsaved changes open a Save & Clear / Don't Save / Cancel prompt; Save & Clear clears only after a validated copy is saved. The browser save picker is used when supported, and canceling it keeps the workspace open.
 - **Local processing:** The browser sends files only to the local service; no online PDF service is used.
 - **Bilingual interface:** English by default, with a persistent English / 简体中文 switch.
 

@@ -7,7 +7,7 @@ import type { WordLayoutMode } from "./wordExport";
 type Tool = "merge" | "replace" | "rotate" | "organize" | "editText" | "pdfToWord" | "batch";
 type LocalWritable = { write(data: Blob): Promise<void>; close(): Promise<void>; abort?: () => Promise<void> };
 type LocalFileHandle = { name: string; getFile(): Promise<File>; createWritable(): Promise<LocalWritable>; queryPermission?: (options: { mode: "readwrite" }) => Promise<PermissionState>; requestPermission?: (options: { mode: "readwrite" }) => Promise<PermissionState> };
-type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { description: string; accept: Record<string, string[]> }[]; multiple?: boolean }) => Promise<LocalFileHandle[]> };
+type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { description: string; accept: Record<string, string[]> }[]; multiple?: boolean }) => Promise<LocalFileHandle[]>; showSaveFilePicker?: (options?: { suggestedName?: string; types?: { description: string; accept: Record<string, string[]> }[] }) => Promise<LocalFileHandle> };
 type SourcePdf = { id: string; file: File; pdf: PDFDocumentProxy; handle?: LocalFileHandle };
 type EditorElement =
   | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean }
@@ -155,6 +155,7 @@ export default function App() {
   const [italic, setItalic] = useState(false);
   const [wordLayoutMode, setWordLayoutMode] = useState<WordLayoutMode>("layout");
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [sources, setSources] = useState<SourcePdf[]>([]);
   const [pages, setPages] = useState<WorkspacePage[]>([]);
   const pagesRef = useRef(pages); pagesRef.current = pages;
@@ -180,6 +181,7 @@ export default function App() {
   const previewColumn = useRef<HTMLDivElement>(null);
   useEffect(() => { localStorage.setItem("pdf-workbench-language", language); document.documentElement.lang = language === "en" ? "en" : "zh-CN"; }, [language]);
   useEffect(() => { if (!sidebarOpen) return; const close = (event: KeyboardEvent) => { if (event.key === "Escape") setSidebarOpen(false); }; window.addEventListener("keydown", close); return () => window.removeEventListener("keydown", close); }, [sidebarOpen]);
+  useEffect(() => { if (!clearDialogOpen || busy) return; const close = (event: KeyboardEvent) => { if (event.key === "Escape") setClearDialogOpen(false); }; window.addEventListener("keydown", close); return () => window.removeEventListener("keydown", close); }, [clearDialogOpen, busy]);
   const t = (text: string) => translate(language, text);
   const currentTool = { ...toolInfo[tool], title: t(toolInfo[tool].title), subtitle: t(toolInfo[tool].subtitle) };
   const sourceById = useMemo(() => new Map(sources.map((source) => [source.id, source])), [sources]);
@@ -209,11 +211,14 @@ export default function App() {
       if (!replacementSource && added[0]) setReplacementSource(added[0].id);
       const incomingPages = added.flatMap((source) => Array.from({ length: source.pdf.numPages }, (_, sourcePageIndex) => ({ id: uid(), sourceId: source.id, sourcePageIndex, rotation: 0, elements: [] as EditorElement[] })));
       const current = pagesRef.current;
+      const isFirstWorkspaceLoad = current.length === 0 && !dirtyRef.current && baselineRef.current === "" && pastRef.current.length === 0;
       let at = current.length;
       if (insertPosition === "start") at = 0;
       else if (insertPosition === "selection" && selected.length) at = Math.max(...selected.map((id) => current.findIndex((page) => page.id === id))) + 1;
       const next = [...current.slice(0, at), ...incomingPages, ...current.slice(at)];
-      setPagesAndDirty(next); setSelected(incomingPages.map((page) => page.id)); if (incomingPages[0]) setActivePageId(incomingPages[0].id);
+      setPagesAndDirty(next, !isFirstWorkspaceLoad);
+      if (isFirstWorkspaceLoad) { baselineRef.current = JSON.stringify(next); setBaseline(baselineRef.current); dirtyRef.current = false; setDirty(false); }
+      setSelected(incomingPages.map((page) => page.id)); if (incomingPages[0]) setActivePageId(incomingPages[0].id);
       setStatus(translateFormat(language, "已添加 {files} 个 PDF，共 {pages} 页。", { files: added.length, pages: incomingPages.length }));
     } catch (reason) { const message = reason instanceof Error ? translateServerError(language, reason.message) : t("无法读取这个 PDF"); setError(message); setStatus(t("处理失败")); }
     finally { setBusy(false); }
@@ -328,9 +333,49 @@ export default function App() {
       return blob;
     } finally { setBusy(false); }
   };
-  const saveAs = async () => {
-    try { const blob = await compile(); const name = (sources[0]?.file.name.replace(/\.pdf$/i, "") || "pdf-workspace") + "_modified.pdf"; download(blob, name); baselineRef.current = JSON.stringify(pagesRef.current); setBaseline(baselineRef.current); dirtyRef.current = false; setDirty(false); setStatus(t("已另存为新 PDF，并通过页面结构校验。")); }
-    catch (reason) { const message = reason instanceof Error ? translateServerError(language, reason.message) : t("处理失败，请检查文件和页码设置。"); setError(message); setStatus(t("处理失败")); }
+  const clearWorkspace = () => {
+    pagesRef.current = []; setPages([]); setSources([]); setSelected([]); setActivePageId("");
+    setSelectedElementId(""); setEditingTextId(""); setPlacementMode(null); setTextValue(""); setSignatureData("");
+    setTextSize(14); setTextColor("#172235"); setFontFamily("Arial"); setBold(false); setItalic(false); setSignatureColor("#163f75"); setZoom(100); setWordLayoutMode("layout");
+    setFocusMode(false); setShowPages(false); setTool("merge"); setReplacementSource(""); setReplacementPages("all"); setInsertPosition("end");
+    pastRef.current = []; setPast([]); futureRef.current = []; setFuture([]);
+    baselineRef.current = ""; setBaseline(""); dirtyRef.current = false; setDirty(false);
+    setClearDialogOpen(false); setStatus(""); setError("");
+    if (fileInput.current) fileInput.current.value = "";
+    if (replacementInput.current) replacementInput.current.value = "";
+  };
+  const saveAs = async (choosePath = false): Promise<boolean> => {
+    const name = (sources[0]?.file.name.replace(/\.pdf$/i, "") || "pdf-workspace") + "_modified.pdf";
+    const picker = choosePath ? (window as FilePickerWindow).showSaveFilePicker : undefined;
+    try {
+      const fileChoice = picker
+        ? picker({ suggestedName: name, types: [{ description: "PDF document", accept: { "application/pdf": [".pdf"] } }] }).then((handle) => ({ handle }), (reason: unknown) => ({ reason }))
+        : null;
+      if (fileChoice) {
+        setBusy(true); setStatus(t("正在等待选择保存位置…"));
+        const choice = await fileChoice;
+        if ("reason" in choice) throw choice.reason;
+        const blob = await compile();
+        setBusy(true);
+        await writeHandle(choice.handle, blob);
+      } else {
+        const blob = await compile(); download(blob, name);
+      }
+      baselineRef.current = JSON.stringify(pagesRef.current); setBaseline(baselineRef.current); dirtyRef.current = false; setDirty(false); setStatus(t("已另存为新 PDF，并通过页面结构校验。")); return true;
+    } catch (reason) {
+      if (choosePath && reason instanceof DOMException && reason.name === "AbortError") { setStatus(t("已取消保存，工作区未清空。")); return false; }
+      const message = reason instanceof Error ? translateServerError(language, reason.message) : t("处理失败，请检查文件和页码设置。"); setError(message); setStatus(t("处理失败")); return false;
+    } finally { setBusy(false); }
+  };
+  const requestClearWorkspace = () => {
+    if (busy) return;
+    if (dirtyRef.current) { setError(""); setClearDialogOpen(true); return; }
+    clearWorkspace();
+  };
+  const saveAndClearWorkspace = async () => {
+    if (busy) return;
+    const saved = await saveAs(true);
+    if (saved) clearWorkspace();
   };
   const exportEditableWord = async () => {
     if (!pages.length) { setError(t("请先将 PDF 添加到工作区。")); return; }
@@ -379,6 +424,7 @@ export default function App() {
   return <LanguageContext.Provider value={language}><div className="app-shell unified-shell" onDragOver={(event) => event.preventDefault()} onDrop={onRootDrop}>
     <input ref={fileInput} type="file" accept="application/pdf,.pdf" multiple onChange={onInputChange} hidden />
     <input ref={replacementInput} type="file" accept="application/pdf,.pdf" onChange={onReplacementInputChange} hidden />
+    {clearDialogOpen && <div className="clear-dialog-backdrop"><section className="clear-dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-dialog-title" aria-describedby="clear-dialog-description"><div className="clear-dialog-icon">!</div><h2 id="clear-dialog-title">{t("你有尚未保存的更改。清空工作区前要先保存吗？")}</h2><p id="clear-dialog-description">{t("保存并清空会先生成经过校验的 PDF 副本；保存被取消或失败时，当前工作区会保留。")}</p>{!pages.length && <p className="clear-dialog-note">{t("当前工作区没有页面，无法另存为 PDF；可选择不保存并清空，或取消。")}</p>}{busy && status && <p className="clear-dialog-progress"><span className="spinner" />{status}</p>}{error && <p className="clear-dialog-error" role="alert">{error}</p>}<div className="clear-dialog-actions"><button className="button button-outline" autoFocus disabled={busy} onClick={() => setClearDialogOpen(false)}>{t("取消")}</button><button className="button button-outline clear-discard-button" disabled={busy} onClick={clearWorkspace}>{t("不保存")}</button><button className="button button-primary" disabled={busy || !pages.length} onClick={() => void saveAndClearWorkspace()}>{busy ? t("正在保存…") : t("保存并清空")}</button></div></section></div>}
     {sidebarOpen && <button className="sidebar-overlay" aria-label={t("关闭导航菜单")} onClick={() => setSidebarOpen(false)} />}
     <aside className={`sidebar ${sidebarOpen ? "sidebar-open" : ""}`}>
       <div className="brand"><div className="brand-mark">P</div><div><strong>PDF Workbench</strong><small>{t("本地页面管理")}</small></div></div>
@@ -396,7 +442,7 @@ export default function App() {
       <div className="sidebar-bottom"><div className="local-badge"><span />{t("本地工作区")}</div><div className="sidebar-privacy"><div className="privacy-icon">◉</div><div><strong>{t("本机处理")}</strong><p>{t("文件只发送到此电脑上的本地服务。")}</p></div></div></div>
     </aside>
     <main className="main-shell unified-main">
-      <header className="topbar unified-topbar"><div className="topbar-title"><button className="menu-toggle" aria-label={t("打开导航菜单")} aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(true)}>☰</button><div className="document-title"><strong>{sources[0]?.file.name || t("未命名工作区")}</strong><span>{translateFormat(language, "{count} 页", { count: pages.length })}{dirty ? ` · ${t("未保存更改")}` : ""}</span></div></div><div className="topbar-actions"><button className="button button-outline button-small" disabled={!past.length || busy} onClick={() => void applyHistory("undo")}>↶ {t("撤销")}</button><button className="button button-outline button-small" disabled={!future.length || busy} onClick={() => void applyHistory("redo")}>↷ {t("重做")}</button><button className="button button-outline button-small" disabled={!pages.length || busy || !sources.some((source) => source.handle && pages.some((page) => page.sourceId === source.id))} title={t("使用打开时保留的文件句柄安全覆盖原始 PDF")} onClick={() => void replaceOriginal()}>{t("替换原文件")}</button><button className="button button-primary button-small" disabled={!pages.length || busy} onClick={() => void saveAs()}>{t("另存为")}</button><button className="language-toggle" onClick={() => setLanguage(language === "en" ? "zh" : "en")}>{language === "en" ? "中文" : "EN"}</button></div></header>
+      <header className="topbar unified-topbar"><div className="topbar-title"><button className="menu-toggle" aria-label={t("打开导航菜单")} aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(true)}>☰</button><div className="document-title"><strong>{sources[0]?.file.name || t("未命名工作区")}</strong><span>{translateFormat(language, "{count} 页", { count: pages.length })}{dirty ? ` · ${t("未保存更改")}` : ""}</span></div><button className="button button-outline button-small new-clear-button" aria-label={t("新建 / 清空")} title={t("清空工作区") } disabled={busy} onClick={requestClearWorkspace}>{t("新建 / 清空")}</button></div><div className="topbar-actions"><button className="button button-outline button-small" disabled={!past.length || busy} onClick={() => void applyHistory("undo")}>↶ {t("撤销")}</button><button className="button button-outline button-small" disabled={!future.length || busy} onClick={() => void applyHistory("redo")}>↷ {t("重做")}</button><button className="button button-outline button-small" disabled={!pages.length || busy || !sources.some((source) => source.handle && pages.some((page) => page.sourceId === source.id))} title={t("使用打开时保留的文件句柄安全覆盖原始 PDF")} onClick={() => void replaceOriginal()}>{t("替换原文件")}</button><button className="button button-primary button-small" disabled={!pages.length || busy} onClick={() => void saveAs()}>{t("另存为")}</button><button className="language-toggle" onClick={() => setLanguage(language === "en" ? "zh" : "en")}>{language === "en" ? "中文" : "EN"}</button></div></header>
       <div className="work-area unified-work-area">
         <div className="workspace-toolbar"><div><span className="eyebrow">{t("文档工作区")}</span><h1>{currentTool.title}</h1><p>{currentTool.subtitle}</p></div><div className="workspace-actions"><button className="button button-outline" onClick={openOriginal}>{t("打开原文件")}</button><button className="button button-primary" onClick={pickAddFiles}>＋ {t("添加更多 PDF")}</button></div></div>
         {tool === "pdfToWord" ? <section className="panel word-export-panel">

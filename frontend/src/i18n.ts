@@ -1,6 +1,17 @@
 export type Language = "en" | "zh";
 
 const english: Record<string, string> = {
+  "新建 / 清空": "New / Clear",
+  "清空工作区": "Clear workspace",
+  "你有尚未保存的更改。清空工作区前要先保存吗？": "You have unsaved changes. Do you want to save before clearing the workspace?",
+  "保存并清空": "Save & Clear",
+  "不保存": "Don't Save",
+  "取消": "Cancel",
+  "保存并清空会先生成经过校验的 PDF 副本；保存被取消或失败时，当前工作区会保留。": "Save & Clear first creates and validates a PDF copy. If saving is canceled or fails, the current workspace stays open.",
+  "当前工作区没有页面，无法另存为 PDF；可选择不保存并清空，或取消。": "There are no pages to save. Choose Don't Save to clear the workspace, or Cancel to keep it.",
+  "已取消保存，工作区未清空。": "Save was canceled. The workspace was kept.",
+  "正在保存…": "Saving…",
+  "正在等待选择保存位置…": "Waiting for a save location…",
   "PDF 转 Word": "PDF to Word",
   "将当前工作区的数字文本导出为可编辑 Word 文档。": "Export editable Word text from the current workspace.",
   "将 {count} 个工作区页面导出为标准 DOCX 文件。": "Export {count} workspace pages to a standard DOCX file.",
