@@ -12,6 +12,8 @@ A local PDF page management app with a React/TypeScript interface and a Python p
 - **Rotate pages:** Rotate individual pages, selected pages, or every page. The thumbnail workspace shows pending orientation changes.
 - **Batch replacement:** Apply one replacement rule to multiple target PDFs, validate each result, and download a ZIP with a processing manifest.
 - **Templates:** Save reusable page rules and source filenames in this browser. PDF contents are never stored in a template.
+- **PDF to editable Word:** Export the current ordered workspace pages as a DOCX using browser-side PDF.js text extraction and the `docx` library. Layout mode reconstructs text lines, approximate indentation, heading levels, and available font styling; plain-flow mode joins nearby lines. Text remains selectable and editable in Word.
+- **Text editing focus mode:** Add, move, resize, and style text boxes on the current PDF page. These annotations stay in the shared workspace and are included in PDF exports.
 - **Output validation:** Reopen generated PDFs and verify page count and page structure before download.
 - **Replace and Undo:** For page replacement, rotation, and merging, open the target PDF with the file picker to enable direct replacement. For merging, choose one of the input PDFs as the target. Original bytes are held in a session undo stack and can be restored after replacement. Save As remains available.
 - **Local processing:** The browser sends files only to the local service; no online PDF service is used.
@@ -19,7 +21,7 @@ A local PDF page management app with a React/TypeScript interface and a Python p
 
 ## Technology
 
-- Frontend: React, TypeScript, Vite, and PDF.js.
+- Frontend: React, TypeScript, Vite, PDF.js, and `docx` for local Word document generation.
 - Local API and PDF engine: Python, FastAPI, and pypdf.
 - Preview: PDF.js renders pages in the browser; document processing runs through the local API.
 
@@ -57,7 +59,7 @@ The development interface is at `http://127.0.0.1:5173`; Vite forwards `/api` re
 
 ## Use
 
-1. Choose Merge, Replace, Rotate, or Batch from the sidebar.
+1. Choose a tool from the sidebar. **PDF to Word** exports the already loaded workspace without asking you to upload the files again.
 2. Drop PDF files into the upload area or browse to select them.
 3. Select pages in the thumbnail grid or type page expressions such as `2,5,8-10`. Source pages also accept `all`.
 4. Run the operation. The app shows processing status, validates output PDFs, and downloads the result through your browser.
@@ -72,6 +74,7 @@ Templates are stored in this browser's local storage. They contain page rules an
 ## Limitations
 
 - Encrypted PDFs are not currently supported.
+- PDF to Word extracts digital text already present in the PDF. It does not run OCR, so scanned image pages have no editable text. Layout is reconstructed from PDF text coordinates and may need adjustment in Word; embedded images are not exported.
 - Direct replacement requires a browser with the File System Access API and a target opened with the relevant file-picker button. Undo backups are kept in memory for the current tab session.
 - The same source-page expression is applied to each source PDF in a replacement operation.
 - Batch output is a ZIP. Individual failures are listed in `batch-results.json`.

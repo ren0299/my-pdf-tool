@@ -2,8 +2,9 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type C
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { drawPdfPage, openPdf, pagesFromExpression } from "./pdf";
 import { translate, translateFormat, translateServerError, type Language } from "./i18n";
+import type { WordLayoutMode } from "./wordExport";
 
-type Tool = "merge" | "replace" | "rotate" | "organize" | "editText" | "batch";
+type Tool = "merge" | "replace" | "rotate" | "organize" | "editText" | "pdfToWord" | "batch";
 type LocalWritable = { write(data: Blob): Promise<void>; close(): Promise<void>; abort?: () => Promise<void> };
 type LocalFileHandle = { name: string; getFile(): Promise<File>; createWritable(): Promise<LocalWritable>; queryPermission?: (options: { mode: "readwrite" }) => Promise<PermissionState>; requestPermission?: (options: { mode: "readwrite" }) => Promise<PermissionState> };
 type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { description: string; accept: Record<string, string[]> }[]; multiple?: boolean }) => Promise<LocalFileHandle[]> };
@@ -23,6 +24,7 @@ const toolInfo: Record<Tool, { title: string; subtitle: string; icon: string }> 
   rotate: { title: "旋转页面", subtitle: "直接调整选中页面或所有页面的方向。", icon: "⟳" },
   organize: { title: "删除 / 排序", subtitle: "删除页面，或拖动缩略图改变文档顺序。", icon: "▦" },
   editText: { title: "编辑文字", subtitle: "在当前页面添加并编辑文字框。", icon: "T" },
+  pdfToWord: { title: "PDF 转 Word", subtitle: "将当前工作区的数字文本导出为可编辑 Word 文档。", icon: "W" },
   batch: { title: "批量与模板", subtitle: "将已保存的页面编排方案应用到当前文档。", icon: "▤" },
 };
 const uid = () => crypto.randomUUID();
@@ -151,6 +153,7 @@ export default function App() {
   const [fontFamily, setFontFamily] = useState("Arial");
   const [bold, setBold] = useState(false);
   const [italic, setItalic] = useState(false);
+  const [wordLayoutMode, setWordLayoutMode] = useState<WordLayoutMode>("layout");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sources, setSources] = useState<SourcePdf[]>([]);
   const [pages, setPages] = useState<WorkspacePage[]>([]);
@@ -329,6 +332,25 @@ export default function App() {
     try { const blob = await compile(); const name = (sources[0]?.file.name.replace(/\.pdf$/i, "") || "pdf-workspace") + "_modified.pdf"; download(blob, name); baselineRef.current = JSON.stringify(pagesRef.current); setBaseline(baselineRef.current); dirtyRef.current = false; setDirty(false); setStatus(t("已另存为新 PDF，并通过页面结构校验。")); }
     catch (reason) { const message = reason instanceof Error ? translateServerError(language, reason.message) : t("处理失败，请检查文件和页码设置。"); setError(message); setStatus(t("处理失败")); }
   };
+  const exportEditableWord = async () => {
+    if (!pages.length) { setError(t("请先将 PDF 添加到工作区。")); return; }
+    setBusy(true); setError(""); setStatus(t("正在从工作区页面提取文字…"));
+    try {
+      const inputPages = pages.map((page) => {
+        const source = sourceById.get(page.sourceId);
+        if (!source) throw new Error(t("页面引用的来源文件无效。"));
+        return { pdf: source.pdf, pageNumber: page.sourcePageIndex + 1, rotation: page.rotation, overlays: page.elements.flatMap((element) => element.type === "text" ? [{ text: element.text, x: element.x, y: element.y, width: element.width, fontSize: element.fontSize, fontFamily: element.fontFamily, color: element.color, bold: element.bold, italic: element.italic }] : []) };
+      });
+      const { buildEditableWord } = await import("./wordExport");
+      const result = await buildEditableWord(inputPages, wordLayoutMode, (done, total) => setStatus(translateFormat(language, "正在提取文字：第 {done} / {total} 页…", { done, total })));
+      const baseName = sources[0]?.file.name.replace(/\.pdf$/i, "") || "pdf-workspace";
+      download(result.blob, `${baseName}_editable.docx`);
+      setStatus(translateFormat(language, "Word 已导出：{pages} 页，{characters} 个文字字符。", { pages: result.pageCount, characters: result.characterCount }));
+      if (result.pagesWithoutText) setStatus(translateFormat(language, "Word 已导出：{pages} 页，{characters} 个文字字符；{empty} 页没有可提取文字（可能是扫描页）。", { pages: result.pageCount, characters: result.characterCount, empty: result.pagesWithoutText }));
+    } catch (reason) {
+      setError(reason instanceof Error ? translateServerError(language, reason.message) : t("Word 导出失败。")); setStatus(t("处理失败"));
+    } finally { setBusy(false); }
+  };
   const replaceOriginal = async () => {
     const primary = sources.find((source) => pages.some((page) => page.sourceId === source.id) && source.handle);
     if (!primary?.handle) { setError(t("直接替换需要使用“打开原文件”导入目标 PDF；也可使用另存为。")); return; }
@@ -353,7 +375,7 @@ export default function App() {
     finally { setBusy(false); }
   };
 
-  const tools: Tool[] = ["merge", "replace", "rotate", "organize", "editText", "batch"];
+  const tools: Tool[] = ["merge", "replace", "rotate", "organize", "editText", "pdfToWord", "batch"];
   return <LanguageContext.Provider value={language}><div className="app-shell unified-shell" onDragOver={(event) => event.preventDefault()} onDrop={onRootDrop}>
     <input ref={fileInput} type="file" accept="application/pdf,.pdf" multiple onChange={onInputChange} hidden />
     <input ref={replacementInput} type="file" accept="application/pdf,.pdf" onChange={onReplacementInputChange} hidden />
@@ -368,7 +390,7 @@ export default function App() {
         {tool === "replace" && <><button className="button button-outline side-action" onClick={() => replacementInput.current?.click()}>＋ {t("添加替换来源 PDF")}</button><label className="side-label">{t("替换来源 PDF")}<select value={replacementSource} onChange={(event) => setReplacementSource(event.target.value)}>{sources.map((source) => <option key={source.id} value={source.id}>{source.file.name}</option>)}</select></label><label className="side-label">{t("来源页码")}<input value={replacementPages} onChange={(event) => setReplacementPages(event.target.value)} placeholder="all / 1,3-5" /></label><button className="button button-primary side-action" disabled={!selected.length || !sources.length} onClick={replaceSelected}>{t("替换选中页面")}</button><p className="side-hint">{t("来源页按顺序插入到最早选中位置；原选中页会移除。")}</p></>}
         {tool === "organize" && <><button className="button button-outline side-action" disabled={!selected.length} onClick={() => deletePages(selected)}>{t("删除选中页面")} ({selected.length})</button><p className="side-hint">{t("拖动中央页面缩略图即可重新排序。")}</p></>}
         {tool === "editText" && <><p className="side-hint">{t("文字编辑会保留在当前工作区页面中，可通过顶部撤销与重做恢复。")}</p><button className="button button-primary side-action" disabled={!activePage} onClick={() => setPlacementMode("text")}>＋ {t("添加文字框")}</button></>}
-        {tool === "editText" && <><p className="side-hint">{t("文字编辑会保留在当前工作区页面中，可通过顶部撤销与重做恢复。")}</p><button className="button button-primary side-action" disabled={!activePage} onClick={() => setPlacementMode("text")}>＋ {t("添加文字框")}</button></>}
+        {tool === "pdfToWord" && <p className="side-hint">{translateFormat(language, "将 {count} 个工作区页面导出为标准 DOCX 文件。", { count: pages.length })}</p>}
         {tool === "batch" && <><button className="button button-outline side-action" onClick={saveTemplate}>＋ {t("保存当前工作区模板")}</button><div className="side-template-list">{templates.map((template) => <div key={template.id} className="side-template"><button onClick={() => applyTemplate(template)}>{template.name}<small>{template.pages.length} {t("页")}</small></button><button aria-label={t("删除模板")} onClick={() => removeTemplate(template.id)}>×</button></div>)}{!templates.length && <p className="side-hint">{t("保存后的模板可在载入相同 PDF 时重用页面顺序和旋转设置。")}</p>}</div></>}
       </section>
       <div className="sidebar-bottom"><div className="local-badge"><span />{t("本地工作区")}</div><div className="sidebar-privacy"><div className="privacy-icon">◉</div><div><strong>{t("本机处理")}</strong><p>{t("文件只发送到此电脑上的本地服务。")}</p></div></div></div>
@@ -377,7 +399,16 @@ export default function App() {
       <header className="topbar unified-topbar"><div className="topbar-title"><button className="menu-toggle" aria-label={t("打开导航菜单")} aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(true)}>☰</button><div className="document-title"><strong>{sources[0]?.file.name || t("未命名工作区")}</strong><span>{translateFormat(language, "{count} 页", { count: pages.length })}{dirty ? ` · ${t("未保存更改")}` : ""}</span></div></div><div className="topbar-actions"><button className="button button-outline button-small" disabled={!past.length || busy} onClick={() => void applyHistory("undo")}>↶ {t("撤销")}</button><button className="button button-outline button-small" disabled={!future.length || busy} onClick={() => void applyHistory("redo")}>↷ {t("重做")}</button><button className="button button-outline button-small" disabled={!pages.length || busy || !sources.some((source) => source.handle && pages.some((page) => page.sourceId === source.id))} title={t("使用打开时保留的文件句柄安全覆盖原始 PDF")} onClick={() => void replaceOriginal()}>{t("替换原文件")}</button><button className="button button-primary button-small" disabled={!pages.length || busy} onClick={() => void saveAs()}>{t("另存为")}</button><button className="language-toggle" onClick={() => setLanguage(language === "en" ? "zh" : "en")}>{language === "en" ? "中文" : "EN"}</button></div></header>
       <div className="work-area unified-work-area">
         <div className="workspace-toolbar"><div><span className="eyebrow">{t("文档工作区")}</span><h1>{currentTool.title}</h1><p>{currentTool.subtitle}</p></div><div className="workspace-actions"><button className="button button-outline" onClick={openOriginal}>{t("打开原文件")}</button><button className="button button-primary" onClick={pickAddFiles}>＋ {t("添加更多 PDF")}</button></div></div>
-        {pages.length === 0 ? <section className="workspace-empty" onClick={pickAddFiles}><span className="empty-upload-icon">↑</span><h2>{t("将 PDF 拖放到此处")}</h2><p>{t("导入一个或多个 PDF，之后可在同一工作区内编辑所有页面。")}</p><button className="button button-primary" onClick={(event) => { event.stopPropagation(); pickAddFiles(); }}>{t("浏览 PDF 文件")}</button></section> : <section className={`panel unified-canvas ${focusMode ? "focus-mode" : ""}`}>
+        {tool === "pdfToWord" ? <section className="panel word-export-panel">
+          <div className="panel-heading"><div><h2>{t("PDF 转可编辑 Word（DOCX）")}</h2><p>{t("从当前工作区的页面顺序直接提取文字，无需重新上传 PDF。")}</p></div><span className="count-pill">{translateFormat(language, "{count} 个页面", { count: pages.length })}</span></div>
+          {!pages.length && <div className="word-empty-state"><p>{t("请先在工作区打开或添加 PDF。")}</p><button className="button button-primary" onClick={openOriginal}>{t("打开原文件")}</button><button className="button button-outline" onClick={pickAddFiles}>＋ {t("添加更多 PDF")}</button></div>}
+          <fieldset className="word-layout-options"><legend>{t("导出选项")}</legend>
+            <label className={wordLayoutMode === "layout" ? "word-option-selected" : ""}><input type="radio" name="word-layout" value="layout" checked={wordLayoutMode === "layout"} onChange={() => setWordLayoutMode("layout")} /><span><strong>{t("提取文字并尽量保留版式")}</strong><small>{t("按 PDF 页面顺序重建文字行、缩进、标题层级和基本字体样式。")}</small></span></label>
+            <label className={wordLayoutMode === "flow" ? "word-option-selected" : ""}><input type="radio" name="word-layout" value="flow" checked={wordLayoutMode === "flow"} onChange={() => setWordLayoutMode("flow")} /><span><strong>{t("纯文字流")}</strong><small>{t("合并相邻文字行，适合后续重新编辑和排版。")}</small></span></label>
+          </fieldset>
+          <div className="word-scan-note"><strong>{t("关于扫描版 PDF")}</strong><p>{t("当前导出会提取 PDF 中已有的数字文字，不包含 OCR。扫描图片页不会自动转换成可编辑文字；导出时会显示没有可提取文字的页数。")}</p></div>
+          <div className="word-export-footer"><span>{translateFormat(language, "{files} 个来源文件 · {pages} 个当前工作区页面", { files: sources.length, pages: pages.length })}</span><button className="button button-primary" disabled={!pages.length || busy} onClick={() => void exportEditableWord()}>{busy ? t("正在生成 DOCX…") : t("导出为可编辑 Word（.docx）")}</button></div>
+        </section> : pages.length === 0 ? <section className="workspace-empty" onClick={pickAddFiles}><span className="empty-upload-icon">↑</span><h2>{t("将 PDF 拖放到此处")}</h2><p>{t("导入一个或多个 PDF，之后可在同一工作区内编辑所有页面。")}</p><button className="button button-primary" onClick={(event) => { event.stopPropagation(); pickAddFiles(); }}>{t("浏览 PDF 文件")}</button></section> : <section className={`panel unified-canvas ${focusMode ? "focus-mode" : ""}`}>
           {!focusMode && <div className="panel-heading"><div><h2>{t("工作区页面")}</h2><p>{t("勾选或 Shift 点击选择页面；拖动卡片调整顺序。所有更改会保留在当前工作区。")}</p></div><div className="selection-actions"><span className="count-pill">{translateFormat(language, "已选 {count} 页 / 共 {total} 页", { count: selected.length, total: pages.length })}</span><button className="button-link" onClick={() => setSelected(pages.map((page) => page.id))}>{t("全选")}</button><button className="button-link" onClick={() => setSelected([])}>{t("清除选择")}</button></div></div>}
           <div className={`workspace-stage ${focusMode ? "stage-focus" : ""} ${focusMode && showPages ? "focus-pages-open" : ""}`}>
             {(!focusMode || showPages) && <aside className="workspace-page-rail"><div className="page-rail-toolbar"><strong>{translateFormat(language, "{count} 页", { count: pages.length })}</strong><button className="button button-small button-outline" onClick={pickAddFiles}>＋ {t("添加")}</button><button className="button-link" onClick={() => setSelected(pages.map((page) => page.id))}>{t("全选")}</button><button className="button-link" onClick={() => setSelected([])}>{t("清除选择")}</button></div><div className="workspace-page-grid">{pages.map((page, index) => { const source = sourceById.get(page.sourceId); return source ? <PageTile key={page.id} source={source} page={page} index={index} selected={selected.includes(page.id)} onSelect={(event) => selectPage(page, index, event)} onRotate={(amount) => rotatePages([page.id], amount)} onDelete={() => deletePages([page.id])} onDragStart={(event) => event.dataTransfer.setData("text/plain", page.id)} onDrop={(event) => { const from = event.dataTransfer.getData("text/plain"); if (from) reorderPage(from, page.id); }} /> : null; })}</div></aside>}

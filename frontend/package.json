@@ -9,6 +9,7 @@
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
+    "docx": "^9.16.2",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
@@ -21,4 +22,3 @@
     "vite": "^6.3.5"
   }
 }
-
