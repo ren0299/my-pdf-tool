@@ -2,6 +2,9 @@ export type Language = "en" | "zh";
 
 const english: Record<string, string> = {
   "新建 / 清空": "New / Clear",
+  "点击重新排序到指定页码": "Click to reorder to a specific page number",
+  "跳转到页码": "Move to page number",
+  "第 {page} 页，点击输入目标页码": "Page {page}; click to enter a target page number",
   "清空工作区": "Clear workspace",
   "你有尚未保存的更改。清空工作区前要先保存吗？": "You have unsaved changes. Do you want to save before clearing the workspace?",
   "保存并清空": "Save & Clear",
