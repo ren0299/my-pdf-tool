@@ -140,10 +140,24 @@ def _merge_png_overlay(writer, page, data: str) -> None:
     page.merge_page(overlay_page)
 
 
-def _remove_edited_widgets(page, field_names: Iterable[str]) -> None:
-    """Remove edited AcroForm widget annotations after their values are flattened into the overlay."""
-    names = {str(name) for name in field_names if name}
-    if not names:
+def _remove_edited_widgets(page, widget_edits: Iterable[object]) -> None:
+    """Remove edited widgets by field name or their source-PDF rectangle."""
+    names: set[str] = set()
+    rectangles: list[tuple[float, float, float, float]] = []
+    for edit in widget_edits:
+        if isinstance(edit, dict):
+            name = edit.get("name")
+            rect = edit.get("rect")
+            if name:
+                names.add(str(name))
+            if isinstance(rect, (list, tuple)) and len(rect) == 4:
+                try:
+                    rectangles.append(tuple(float(value) for value in rect))
+                except (TypeError, ValueError):
+                    pass
+        elif edit:
+            names.add(str(edit))
+    if not names and not rectangles:
         return
     annotations = page.get("/Annots")
     if not annotations:
@@ -165,7 +179,13 @@ def _remove_edited_widgets(page, field_names: Iterable[str]) -> None:
             parent = current.get("/Parent")
             current = parent.get_object() if parent is not None and hasattr(parent, "get_object") else parent
         full_name = ".".join(reversed(parts))
-        if full_name not in names:
+        rect = annotation.get("/Rect")
+        annotation_rect = tuple(float(value) for value in rect) if rect and len(rect) == 4 else None
+        matches_rect = annotation_rect is not None and any(
+            all(abs(actual - expected) <= 1.0 for actual, expected in zip(annotation_rect, target))
+            for target in rectangles
+        )
+        if full_name not in names and not matches_rect:
             retained.append(reference)
     if retained:
         page[NameObject("/Annots")] = retained
@@ -256,12 +276,12 @@ def assemble_workspace(payloads: Iterable[bytes], page_specs: list[dict]) -> tup
         if rotation not in (0, 90, 180, 270):
             raise ValueError("页面旋转角度只能是 0、90、180 或 270 度。")
         page = copy.copy(source.pages[page_index])
+        _remove_edited_widgets(page, spec.get("widgetEdits", []))
         if rotation:
             page.rotate(rotation)
         if page.rotation:
             page.transfer_rotation_to_content()
         output_page = writer.add_page(page)
-        _remove_edited_widgets(output_page, spec.get("widgetEdits", []))
         overlay = str(spec.get("overlay", ""))
         if overlay:
             try:

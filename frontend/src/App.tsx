@@ -10,7 +10,7 @@ type LocalFileHandle = { name: string; getFile(): Promise<File>; createWritable(
 type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { description: string; accept: Record<string, string[]> }[]; multiple?: boolean }) => Promise<LocalFileHandle[]>; showSaveFilePicker?: (options?: { suggestedName?: string; types?: { description: string; accept: Record<string, string[]> }[] }) => Promise<LocalFileHandle> };
 type SourcePdf = { id: string; file: File; pdf: PDFDocumentProxy; handle?: LocalFileHandle };
 type EditorElement =
-  | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean; originalText?: string; widgetName?: string; pageId?: string }
+  | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean; originalText?: string; widgetName?: string; widgetRect?: [number, number, number, number]; pageId?: string }
   | { id: string; type: "signature"; x: number; y: number; width: number; dataUrl: string };
 type ExistingTextBlock = Extract<EditorElement, { type: "text" }>;
 type WorkspacePage = { id: string; sourceId: string; sourcePageIndex: number; rotation: number; elements: EditorElement[] };
@@ -139,7 +139,7 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
         const width = Math.max(8, Math.abs(second[0] - first[0])); const height = Math.max(8, Math.abs(second[1] - first[1]));
         const name = annotation.fieldName || `field-${index}`;
         const value = typeof annotation.fieldValue === "string" ? annotation.fieldValue : "";
-        blocks.push({ id: `pdf-widget-${page.id}-${name}`, pageId: page.id, type: "text", x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, text: value, originalText: value, fontSize: Math.max(8, Math.min(18, height * .58)), fontFamily: "Arial", color: "#111111", widgetName: name });
+        blocks.push({ id: `pdf-widget-${page.id}-${name}`, pageId: page.id, type: "text", x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, text: value, originalText: value, fontSize: Math.max(8, Math.min(18, height * .58)), fontFamily: "Arial", color: "#111111", widgetName: name, widgetRect: annotation.rect as [number, number, number, number] });
       });
       if (active) setDetectedText(blocks);
     };
@@ -421,7 +421,7 @@ export default function App() {
       const used = [...new Set(workspacePages.map((page) => page.sourceId))]; const form = new FormData();
       used.forEach((id) => { const source = sourceById.get(id); if (!source) throw new Error(t("页面引用的来源文件无效。")); form.append("files", source.file, source.file.name); });
       const fileIndex = new Map(used.map((id, index) => [id, index]));
-      const pageSpecs = await Promise.all(workspacePages.map(async (page) => ({ sourceIndex: fileIndex.get(page.sourceId), pageIndex: page.sourcePageIndex, rotation: page.rotation, overlay: sourceById.has(page.sourceId) ? await renderElementOverlay(page, sourceById.get(page.sourceId)!) : "", widgetEdits: page.elements.flatMap((element) => element.type === "text" && element.widgetName ? [element.widgetName] : []) })));
+      const pageSpecs = await Promise.all(workspacePages.map(async (page) => ({ sourceIndex: fileIndex.get(page.sourceId), pageIndex: page.sourcePageIndex, rotation: page.rotation, overlay: sourceById.has(page.sourceId) ? await renderElementOverlay(page, sourceById.get(page.sourceId)!) : "", widgetEdits: page.elements.flatMap((element) => element.type === "text" && element.widgetName ? [{ name: element.widgetName, rect: element.widgetRect }] : []) })));
       form.append("pages", JSON.stringify(pageSpecs));
       const response = await fetch("/api/workspace/compile", { method: "POST", body: form }); if (!response.ok) throw new Error(await responseError(response, language));
       const blob = await response.blob(); const verification = await openPdf(blob); const document = await verification.promise;
