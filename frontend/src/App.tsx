@@ -152,6 +152,11 @@ function drawElements(ctx: CanvasRenderingContext2D, width: number, height: numb
       images.push(new Promise((resolve) => { image.onload = () => { const targetWidth = element.width * width; const targetHeight = element.height * height; ctx.drawImage(image, element.x * width, element.y * height, targetWidth, targetHeight); resolve(); }; image.onerror = () => resolve(); image.src = element.dataUrl; }));
     } else if (element.type === "mark") {
       drawMarkPath(ctx, element.x * width, element.y * height, element.width * width, element.height * height, element.symbol, element.color, scale);
+    } else if (element.type === "checkbox") {
+      const x = element.x * width; const y = element.y * height; const boxWidth = element.width * width; const boxHeight = element.height * height;
+      ctx.save(); ctx.fillStyle = "#ffffff"; ctx.fillRect(x, y, boxWidth, boxHeight);
+      ctx.strokeStyle = "#26364a"; ctx.lineWidth = Math.max(1, scale * .65); ctx.strokeRect(x + ctx.lineWidth / 2, y + ctx.lineWidth / 2, Math.max(0, boxWidth - ctx.lineWidth), Math.max(0, boxHeight - ctx.lineWidth)); ctx.restore();
+      if (element.checked) drawMarkPath(ctx, x, y, boxWidth, boxHeight, "check", element.color || "#16834a", scale);
     }
   }
   return Promise.all(images);
@@ -584,7 +589,14 @@ export default function App() {
       const used = [...new Set(workspacePages.map((page) => page.sourceId))]; const form = new FormData();
       used.forEach((id) => { const source = sourceById.get(id); if (!source) throw new Error(t("页面引用的来源文件无效。")); form.append("files", source.file, source.file.name); });
       const fileIndex = new Map(used.map((id, index) => [id, index]));
-      const pageSpecs = await Promise.all(workspacePages.map(async (page) => ({ sourceIndex: fileIndex.get(page.sourceId), pageIndex: page.sourcePageIndex, rotation: page.rotation, overlay: sourceById.has(page.sourceId) ? await renderElementOverlay(page, sourceById.get(page.sourceId)!) : "", widgetEdits: page.elements.flatMap((element) => element.type === "text" && element.widgetName ? [{ name: element.widgetName, rect: element.widgetRect }] : []), checkboxEdits: page.elements.flatMap((element) => element.type === "checkbox" ? [{ name: element.widgetName, rect: element.widgetRect, checked: element.checked, color: element.color || markColor, onValueName: element.onValueName }] : []) })));
+      const pageSpecs = await Promise.all(workspacePages.map(async (page) => {
+        const checkboxEdits = page.elements.flatMap((element) => element.type === "checkbox" ? [{ name: element.widgetName, rect: element.widgetRect, checked: element.checked, color: element.color || markColor, onValueName: element.onValueName }] : []);
+        const widgetEdits = [
+          ...page.elements.flatMap((element) => element.type === "text" && element.widgetName ? [{ name: element.widgetName, rect: element.widgetRect }] : []),
+          ...checkboxEdits.map(({ rect }) => ({ rect })),
+        ];
+        return { sourceIndex: fileIndex.get(page.sourceId), pageIndex: page.sourcePageIndex, rotation: page.rotation, overlay: sourceById.has(page.sourceId) ? await renderElementOverlay(page, sourceById.get(page.sourceId)!) : "", widgetEdits, checkboxEdits };
+      }));
       form.append("pages", JSON.stringify(pageSpecs));
       const response = await fetch("/api/workspace/compile", { method: "POST", body: form }); if (!response.ok) throw new Error(await responseError(response, language));
       const blob = await response.blob(); const verification = await openPdf(blob); const document = await verification.promise;
