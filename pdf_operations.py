@@ -16,9 +16,10 @@ from PIL import Image
 try:
     from pypdf import PdfReader, PdfWriter
     from pypdf._page import PageObject
-    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+    from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 except ImportError:
     PdfReader = PdfWriter = None
+    ArrayObject = None
 
 
 ProgressCallback = Callable[[str, int], None]
@@ -139,6 +140,39 @@ def _merge_png_overlay(writer, page, data: str) -> None:
     page.merge_page(overlay_page)
 
 
+def _remove_edited_widgets(page, field_names: Iterable[str]) -> None:
+    """Remove edited AcroForm widget annotations after their values are flattened into the overlay."""
+    names = {str(name) for name in field_names if name}
+    if not names:
+        return
+    annotations = page.get("/Annots")
+    if not annotations:
+        return
+    retained = ArrayObject()
+    for reference in annotations:
+        annotation = reference.get_object()
+        if str(annotation.get("/Subtype", "")) != "/Widget":
+            retained.append(reference)
+            continue
+        parts = []
+        current = annotation
+        visited = set()
+        while current is not None and id(current) not in visited:
+            visited.add(id(current))
+            name = current.get("/T")
+            if name:
+                parts.append(str(name))
+            parent = current.get("/Parent")
+            current = parent.get_object() if parent is not None and hasattr(parent, "get_object") else parent
+        full_name = ".".join(reversed(parts))
+        if full_name not in names:
+            retained.append(reference)
+    if retained:
+        page[NameObject("/Annots")] = retained
+    elif NameObject("/Annots") in page:
+        del page[NameObject("/Annots")]
+
+
 def save_validated_pdf(
     data: bytes,
     output_path: str | Path,
@@ -227,6 +261,7 @@ def assemble_workspace(payloads: Iterable[bytes], page_specs: list[dict]) -> tup
         if page.rotation:
             page.transfer_rotation_to_content()
         output_page = writer.add_page(page)
+        _remove_edited_widgets(output_page, spec.get("widgetEdits", []))
         overlay = str(spec.get("overlay", ""))
         if overlay:
             try:

@@ -2,6 +2,8 @@ export type Language = "en" | "zh";
 
 const english: Record<string, string> = {
   "新建 / 清空": "New / Clear",
+  "删除选中内容": "Delete selected item",
+  "单击 PDF 文字或表单字段即可编辑": "Click existing PDF text or form fields to edit",
   "添加 / 合并文件": "Add / Merge Files",
   "添加 PDF、Word 或图片": "Add PDF, Word, or Images",
   "添加文件": "Add Files",
