@@ -411,18 +411,22 @@ export default function App() {
     let writer: LocalWritable | null = null; try { writer = await handle.createWritable(); await writer.write(blob); await writer.close(); } catch (reason) { if (writer?.abort) await writer.abort().catch(() => undefined); throw reason; }
   };
   const compile = async () => {
-    if (!pages.length) throw new Error(t("工作区至少需要一页。"));
+    // Text editors commit on blur. If Save As is clicked while a textarea is
+    // focused, its blur handler updates pagesRef synchronously before this
+    // async compiler runs, while the rendered `pages` closure can still be stale.
+    const workspacePages = pagesRef.current;
+    if (!workspacePages.length) throw new Error(t("工作区至少需要一页。"));
     setBusy(true); setError(""); setStatus(t("正在编译并校验当前工作区…"));
     try {
-      const used = [...new Set(pages.map((page) => page.sourceId))]; const form = new FormData();
+      const used = [...new Set(workspacePages.map((page) => page.sourceId))]; const form = new FormData();
       used.forEach((id) => { const source = sourceById.get(id); if (!source) throw new Error(t("页面引用的来源文件无效。")); form.append("files", source.file, source.file.name); });
       const fileIndex = new Map(used.map((id, index) => [id, index]));
-      const pageSpecs = await Promise.all(pages.map(async (page) => ({ sourceIndex: fileIndex.get(page.sourceId), pageIndex: page.sourcePageIndex, rotation: page.rotation, overlay: sourceById.has(page.sourceId) ? await renderElementOverlay(page, sourceById.get(page.sourceId)!) : "", widgetEdits: page.elements.flatMap((element) => element.type === "text" && element.widgetName ? [element.widgetName] : []) })));
+      const pageSpecs = await Promise.all(workspacePages.map(async (page) => ({ sourceIndex: fileIndex.get(page.sourceId), pageIndex: page.sourcePageIndex, rotation: page.rotation, overlay: sourceById.has(page.sourceId) ? await renderElementOverlay(page, sourceById.get(page.sourceId)!) : "", widgetEdits: page.elements.flatMap((element) => element.type === "text" && element.widgetName ? [element.widgetName] : []) })));
       form.append("pages", JSON.stringify(pageSpecs));
       const response = await fetch("/api/workspace/compile", { method: "POST", body: form }); if (!response.ok) throw new Error(await responseError(response, language));
       const blob = await response.blob(); const verification = await openPdf(blob); const document = await verification.promise;
       const actualPages = document.numPages; await verification.destroy();
-      if (actualPages !== pages.length) throw new Error(translateFormat(language, "输出页数校验失败：预期 {expected} 页，实际 {actual} 页。", { expected: pages.length, actual: actualPages }));
+      if (actualPages !== workspacePages.length) throw new Error(translateFormat(language, "输出页数校验失败：预期 {expected} 页，实际 {actual} 页。", { expected: workspacePages.length, actual: actualPages }));
       return blob;
     } finally { setBusy(false); }
   };
