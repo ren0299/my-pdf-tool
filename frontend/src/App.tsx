@@ -10,7 +10,7 @@ type LocalFileHandle = { name: string; getFile(): Promise<File>; createWritable(
 type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { description: string; accept: Record<string, string[]> }[]; multiple?: boolean }) => Promise<LocalFileHandle[]>; showSaveFilePicker?: (options?: { suggestedName?: string; types?: { description: string; accept: Record<string, string[]> }[] }) => Promise<LocalFileHandle> };
 type SourcePdf = { id: string; file: File; pdf: PDFDocumentProxy; handle?: LocalFileHandle };
 type EditorElement =
-  | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean; originalText?: string; widgetName?: string; widgetRect?: [number, number, number, number]; centerVertically?: boolean; multiline?: boolean; pageId?: string }
+  | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean; originalText?: string; widgetName?: string; widgetRect?: [number, number, number, number]; centerVertically?: boolean; multiline?: boolean; gridLineHeight?: number; pageId?: string }
   | { id: string; type: "signature"; x: number; y: number; width: number; dataUrl: string };
 type ExistingTextBlock = Extract<EditorElement, { type: "text" }>;
 type WorkspacePage = { id: string; sourceId: string; sourcePageIndex: number; rotation: number; elements: EditorElement[] };
@@ -63,15 +63,45 @@ function PageTile({ source, page, index, totalPages, selected, onSelect, onRotat
   </div>;
 }
 
+function detectGridLineHeight(canvas: HTMLCanvasElement | null, x: number, y: number, width: number, height: number, viewportWidth: number): number | undefined {
+  if (!canvas?.width || !canvas.height || width <= 0 || height <= 0) return undefined;
+  const left = Math.max(0, Math.floor(x * canvas.width)); const top = Math.max(0, Math.floor(y * canvas.height));
+  const right = Math.min(canvas.width, Math.ceil((x + width) * canvas.width)); const bottom = Math.min(canvas.height, Math.ceil((y + height) * canvas.height));
+  const sampleWidth = right - left; const sampleHeight = bottom - top;
+  if (sampleWidth < 12 || sampleHeight < 12) return undefined;
+  try {
+    const pixels = canvas.getContext("2d")?.getImageData(left, top, sampleWidth, sampleHeight).data;
+    if (!pixels) return undefined;
+    const rows: number[] = [];
+    for (let row = 1; row < sampleHeight - 1; row += 1) {
+      let dark = 0;
+      for (let col = Math.floor(sampleWidth * .06); col < sampleWidth * .94; col += 1) {
+        const offset = (row * sampleWidth + col) * 4;
+        if (pixels[offset + 3] > 100 && pixels[offset] < 185 && pixels[offset + 1] < 185 && pixels[offset + 2] < 185) dark += 1;
+      }
+      if (dark / (sampleWidth * .88) > .48) rows.push(row);
+    }
+    const centers: number[] = [];
+    for (let index = 0; index < rows.length;) {
+      let end = index;
+      while (end + 1 < rows.length && rows[end + 1] - rows[end] <= 2) end += 1;
+      centers.push((rows[index] + rows[end]) / 2); index = end + 1;
+    }
+    const spacings = centers.slice(1).map((value, index) => value - centers[index]).filter((value) => value >= 6 && value <= sampleHeight * .7).sort((a, b) => a - b);
+    if (spacings.length < 2) return undefined;
+    return spacings[Math.floor(spacings.length / 2)] / (canvas.width / viewportWidth);
+  } catch { return undefined; }
+}
+
 function drawElements(ctx: CanvasRenderingContext2D, width: number, height: number, scale: number, elements: EditorElement[]) {
   ctx.clearRect(0, 0, width, height);
   const images: Promise<void>[] = [];
   for (const element of elements) {
     if (element.type === "text") {
       const x = element.x * width; const y = element.y * height; const maxWidth = (element.width || .36) * width; const boxHeight = (element.height || .2) * height;
-      if (element.originalText !== undefined) { ctx.save(); ctx.fillStyle = "#ffffff"; ctx.fillRect(x, y, maxWidth, boxHeight); ctx.restore(); }
+      if (element.originalText !== undefined && !element.widgetName) { ctx.save(); ctx.fillStyle = "#ffffff"; ctx.fillRect(x, y, maxWidth, boxHeight); ctx.restore(); }
       ctx.fillStyle = element.color; ctx.font = `${element.italic ? "italic " : ""}${element.bold ? "bold " : ""}${element.fontSize * scale}px "${element.fontFamily || "Arial"}", sans-serif`; ctx.textBaseline = "top";
-      const lineHeight = element.fontSize * scale * 1.2; const inset = Math.max(2, element.fontSize * scale * 0.16); const availableWidth = Math.max(1, maxWidth - inset * 2);
+      const gridAligned = Boolean(element.multiline && element.gridLineHeight); const lineHeight = (gridAligned ? element.gridLineHeight! : element.fontSize * 1.2) * scale; const inset = gridAligned ? 0 : Math.max(2, element.fontSize * scale * 0.16); const availableWidth = Math.max(1, maxWidth - inset * 2);
       ctx.save(); ctx.beginPath(); ctx.rect(x, y, maxWidth, boxHeight); ctx.clip();
       const lines: string[] = [];
       for (const paragraph of element.text.replace(/\r\n?/g, "\n").split("\n")) {
@@ -85,7 +115,7 @@ function drawElements(ctx: CanvasRenderingContext2D, width: number, height: numb
       }
       const visibleLines = lines.slice(0, Math.max(1, Math.floor((boxHeight - inset * 2) / lineHeight)));
       const textHeight = visibleLines.length * lineHeight;
-      const firstY = element.centerVertically ? y + Math.max(inset, (boxHeight - textHeight) / 2) : y + inset;
+      const firstY = element.centerVertically && !gridAligned ? y + Math.max(inset, (boxHeight - textHeight) / 2) : y + inset;
       visibleLines.forEach((line, row) => ctx.fillText(line, x + inset, firstY + row * lineHeight, availableWidth));
       ctx.restore();
     } else {
@@ -156,7 +186,10 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
         const widgetColor = colorValues?.length === 3 ? `#${colorValues.map((channel) => Math.round(Math.max(0, Math.min(255, channel <= 1 ? channel * 255 : channel))).toString(16).padStart(2, "0")).join("")}` : "#111111";
         const widgetFont = appearance?.fontName || "";
         const widgetFamily = /times|serif/i.test(widgetFont) ? "Times New Roman" : /courier|mono/i.test(widgetFont) ? "Courier New" : "Arial";
-        blocks.push({ id: `pdf-widget-${page.id}-${name}`, pageId: page.id, type: "text", x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, text: value, originalText: value, fontSize: appearance?.fontSize || Math.max(8, Math.min(18, height * .58)), fontFamily: widgetFamily, color: widgetColor, centerVertically: true, multiline: Boolean((annotation.fieldFlags || 0) & 4096) || height > 40, widgetName: name, widgetRect: annotation.rect as [number, number, number, number] });
+        const multiline = Boolean((annotation.fieldFlags || 0) & 4096) || height > 40;
+        const detectedGridStep = multiline ? detectGridLineHeight(baseCanvas.current, left / viewport.width, top / viewport.height, width / viewport.width, height / viewport.height, viewport.width) : undefined;
+        const gridLineHeight = multiline ? detectedGridStep || height / Math.max(2, Math.round(height / 18)) : undefined;
+        blocks.push({ id: `pdf-widget-${page.id}-${name}`, pageId: page.id, type: "text", x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, text: value, originalText: value, fontSize: appearance?.fontSize || Math.max(8, Math.min(18, height * .58)), fontFamily: widgetFont ? widgetFamily : (multiline ? "monospace" : widgetFamily), color: widgetColor, centerVertically: !multiline, multiline, gridLineHeight, widgetName: name, widgetRect: annotation.rect as [number, number, number, number] });
       });
       if (active) setDetectedText(blocks);
     };
@@ -179,13 +212,13 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
   };
   return <div ref={stageRef} className={`page-preview-stage ${placementMode ? "placement-active" : ""}`} onClick={place} style={{ "--page-zoom": zoom / 100 } as React.CSSProperties}>
     <canvas ref={baseCanvas} className="page-preview-base" /><canvas ref={overlayCanvas} className="page-preview-overlay" />
-    {focusMode && bounds && page.elements.filter((element): element is ExistingTextBlock => element.type === "text").map((element) => { const draft = elementDraft?.id === element.id ? elementDraft : element; const isOriginal = element.originalText !== undefined; return <div key={element.id} className={`text-box-overlay ${isOriginal ? "pdf-original-text" : ""} ${selectedElementId === element.id ? "text-box-selected" : ""}`} style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${(draft.width || element.width || .36) * 100}%`, height: `${(draft.height || element.height || .2) * 100}%`, fontFamily: element.fontFamily || "Arial", fontSize: `calc(var(--page-zoom) * ${element.fontSize * 1.33}px)`, color: isOriginal && editingTextId !== element.id ? "transparent" : element.color, fontWeight: element.bold ? 700 : 400, fontStyle: element.italic ? "italic" : "normal" }} onPointerDown={(event) => { if (!isOriginal) beginMove(event, element); else event.stopPropagation(); }} onClick={(event) => { event.stopPropagation(); onSelectElement(element.id, page.id); if (isOriginal) onEditText(element.id); }} onDoubleClick={(event) => { event.stopPropagation(); onEditText(element.id); }}>
-      {editingTextId === element.id ? <textarea autoFocus rows={element.multiline ? 4 : 1} aria-multiline={Boolean(element.multiline)} defaultValue={element.text} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(element.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); }} /> : <span>{element.text}</span>}
+    {focusMode && bounds && page.elements.filter((element): element is ExistingTextBlock => element.type === "text").map((element) => { const draft = elementDraft?.id === element.id ? elementDraft : element; const isOriginal = element.originalText !== undefined; const gridRowHeight = `calc(var(--page-zoom) * ${(element.gridLineHeight || element.fontSize * 1.4) * 1.33}px)`; return <div key={element.id} className={`text-box-overlay ${isOriginal ? "pdf-original-text" : ""} ${selectedElementId === element.id ? "text-box-selected" : ""}`} style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${(draft.width || element.width || .36) * 100}%`, height: `${(draft.height || element.height || .2) * 100}%`, fontFamily: element.fontFamily || "Arial", fontSize: `calc(var(--page-zoom) * ${element.fontSize * 1.33}px)`, color: isOriginal && editingTextId !== element.id ? "transparent" : element.color, fontWeight: element.bold ? 700 : 400, fontStyle: element.italic ? "italic" : "normal", "--grid-row-height": gridRowHeight } as React.CSSProperties} onPointerDown={(event) => { if (!isOriginal) beginMove(event, element); else event.stopPropagation(); }} onClick={(event) => { event.stopPropagation(); onSelectElement(element.id, page.id); if (isOriginal) onEditText(element.id); }} onDoubleClick={(event) => { event.stopPropagation(); onEditText(element.id); }}>
+      {editingTextId === element.id ? <textarea className={element.multiline ? "multiline-grid-editor" : ""} autoFocus rows={element.multiline ? 4 : 1} aria-multiline={Boolean(element.multiline)} defaultValue={element.text} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(element.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); }} /> : <span>{element.text}</span>}
       {!isOriginal && selectedElementId === element.id && <button className="text-box-resize" title={translate(language, "调整文字框大小")} onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return; const startW = element.width || .36; const startH = element.height || .2; const sx = event.clientX; const sy = event.clientY; let size = { width: startW, height: startH }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); const move = (e: globalThis.PointerEvent) => { size = { width: Math.max(.08, Math.min(1 - element.x, startW + (e.clientX - sx) / rect.width)), height: Math.max(.05, Math.min(1 - element.y, startH + (e.clientY - sy) / rect.height)) }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); }; const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, size, page.id); setElementDraft(null); }; window.addEventListener("pointermove", move); window.addEventListener("pointerup", end, { once: true }); }}>◢</button>}
     </div>; })}
-     {focusMode && bounds && detectedText.filter((block) => !page.elements.some((element) => element.id === block.id)).map((block) => <div key={block.id} className={`pdf-text-hitbox ${selectedElementId === block.id ? "pdf-text-hitbox-selected" : ""}`} style={{ left: `${block.x * 100}%`, top: `${block.y * 100}%`, width: `${block.width! * 100}%`, height: `${block.height! * 100}%`, fontFamily: block.fontFamily || "Arial", fontSize: `calc(var(--page-zoom) * ${block.fontSize * 1.33}px)`, color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal" }} onClick={(event) => { event.stopPropagation(); onSelectExisting(block); onEditText(block.id); }}>
-       {editingTextId === block.id && <textarea autoFocus rows={block.multiline ? 4 : 1} aria-multiline={Boolean(block.multiline)} defaultValue={block.text} style={{ fontFamily: block.fontFamily || "Arial", fontSize: "inherit", color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal" }} onClick={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(block.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.value = block.text; event.currentTarget.blur(); } }} />}
-    </div>)}
+     {focusMode && bounds && detectedText.filter((block) => !page.elements.some((element) => element.id === block.id)).map((block) => { const gridRowHeight = `calc(var(--page-zoom) * ${(block.gridLineHeight || block.fontSize * 1.4) * 1.33}px)`; return <div key={block.id} className={`pdf-text-hitbox ${selectedElementId === block.id ? "pdf-text-hitbox-selected" : ""}`} style={{ left: `${block.x * 100}%`, top: `${block.y * 100}%`, width: `${block.width! * 100}%`, height: `${block.height! * 100}%`, fontFamily: block.fontFamily || "Arial", fontSize: `calc(var(--page-zoom) * ${block.fontSize * 1.33}px)`, color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal", "--grid-row-height": gridRowHeight } as React.CSSProperties} onClick={(event) => { event.stopPropagation(); onSelectExisting(block); onEditText(block.id); }}>
+       {editingTextId === block.id && <textarea className={block.multiline ? "multiline-grid-editor" : ""} autoFocus rows={block.multiline ? 4 : 1} aria-multiline={Boolean(block.multiline)} defaultValue={block.text} style={{ fontFamily: block.fontFamily || "Arial", fontSize: "inherit", color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal" }} onClick={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(block.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.value = block.text; event.currentTarget.blur(); } }} />}
+     </div>; })}
     {loading && <span className="preview-loading">···</span>}
     {placementMode && <span className="placement-hint">{translate(language, placementMode === "text" ? "点击页面放置文字" : "点击页面放置签名")}</span>}
   </div>;
