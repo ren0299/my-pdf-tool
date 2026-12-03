@@ -11,7 +11,7 @@ type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { d
 type SourcePdf = { id: string; file: File; pdf: PDFDocumentProxy; handle?: LocalFileHandle };
 type EditorElement =
   | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean; originalText?: string; widgetName?: string; widgetRect?: [number, number, number, number]; centerVertically?: boolean; multiline?: boolean; gridLineHeight?: number; pageId?: string }
-  | { id: string; type: "signature"; x: number; y: number; width: number; dataUrl: string };
+  | { id: string; type: "signature"; x: number; y: number; width: number; height: number; dataUrl: string };
 type ExistingTextBlock = Extract<EditorElement, { type: "text" }>;
 type WorkspacePage = { id: string; sourceId: string; sourcePageIndex: number; rotation: number; elements: EditorElement[] };
 type SavedTemplate = { id: string; name: string; pages: { fileName: string; sourcePageIndex: number; rotation: number }[] };
@@ -31,6 +31,23 @@ const toolInfo: Record<Tool, { title: string; subtitle: string; icon: string }> 
 const uid = () => crypto.randomUUID();
 const isPdf = (file: File) => file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
 const importableFile = (file: File) => /\.(pdf|doc|docx|odt|rtf|png|jpe?g|webp|bmp|tiff?)$/i.test(file.name);
+
+async function prepareSignatureImage(file: File, removeLightBackground: boolean): Promise<{ dataUrl: string; width: number; height: number }> {
+  const bitmap = await createImageBitmap(file);
+  const canvas = document.createElement("canvas"); canvas.width = bitmap.width; canvas.height = bitmap.height;
+  const context = canvas.getContext("2d"); if (!context) { bitmap.close(); throw new Error("无法读取签名图片。"); }
+  context.drawImage(bitmap, 0, 0); bitmap.close();
+  if (removeLightBackground) {
+    const image = context.getImageData(0, 0, canvas.width, canvas.height); const data = image.data;
+    for (let index = 0; index < data.length; index += 4) {
+      const red = data[index]; const green = data[index + 1]; const blue = data[index + 2];
+      const light = Math.min(red, green, blue); const spread = Math.max(red, green, blue) - light;
+      if (spread < 38 && light > 205) data[index + 3] = Math.round(data[index + 3] * Math.max(0, Math.min(1, (250 - light) / 45)));
+    }
+    context.putImageData(image, 0, 0);
+  }
+  return { dataUrl: canvas.toDataURL("image/png"), width: canvas.width, height: canvas.height };
+}
 
 function PageTile({ source, page, index, totalPages, selected, onSelect, onRotate, onDelete, onMovePage, onDragStart, onDrop }: {
   source: SourcePdf; page: WorkspacePage; index: number; selected: boolean;
@@ -122,13 +139,13 @@ function drawElements(ctx: CanvasRenderingContext2D, width: number, height: numb
       ctx.restore();
     } else {
       const image = new Image();
-      images.push(new Promise((resolve) => { image.onload = () => { const targetWidth = element.width * width; ctx.drawImage(image, element.x * width, element.y * height, targetWidth, targetWidth * image.height / image.width); resolve(); }; image.onerror = () => resolve(); image.src = element.dataUrl; }));
+      images.push(new Promise((resolve) => { image.onload = () => { const targetWidth = element.width * width; const targetHeight = element.height * height; ctx.drawImage(image, element.x * width, element.y * height, targetWidth, targetHeight); resolve(); }; image.onerror = () => resolve(); image.src = element.dataUrl; }));
     }
   }
   return Promise.all(images);
 }
 
-function PagePreview({ source, page, placementMode, onPlace, focusMode, selectedElementId, editingTextId, onSelectElement, onSelectExisting, onEditText, onCommitText, onUpdateElement, zoom }: { source: SourcePdf; page: WorkspacePage; placementMode: "text" | "signature" | null; onPlace: (point: { x: number; y: number }, pageId: string) => void; focusMode: boolean; selectedElementId: string; editingTextId: string; onSelectElement: (id: string, pageId: string) => void; onSelectExisting: (block: ExistingTextBlock) => void; onEditText: (id: string) => void; onCommitText: (id: string, text: string, pageId: string) => void; onUpdateElement: (id: string, values: Partial<ExistingTextBlock>, pageId: string) => void; zoom: number }) {
+function PagePreview({ source, page, placementMode, onPlace, focusMode, selectedElementId, editingTextId, onSelectElement, onSelectExisting, onEditText, onCommitText, onUpdateElement, zoom }: { source: SourcePdf; page: WorkspacePage; placementMode: "text" | "signature" | null; onPlace: (point: { x: number; y: number }, pageId: string, pageAspect: number) => void; focusMode: boolean; selectedElementId: string; editingTextId: string; onSelectElement: (id: string, pageId: string) => void; onSelectExisting: (block: ExistingTextBlock) => void; onEditText: (id: string) => void; onCommitText: (id: string, text: string, pageId: string) => void; onUpdateElement: (id: string, values: Partial<EditorElement>, pageId: string) => void; zoom: number }) {
   const language = useContext(LanguageContext);
   const baseCanvas = useRef<HTMLCanvasElement>(null); const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const [loading, setLoading] = useState(true);
@@ -152,7 +169,7 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
       const { scale } = await drawPdfPage(source.pdf, page.sourcePageIndex + 1, base, page.rotation, 760);
       if (active) setPageRenderScale(scale);
       overlay.width = base.width; overlay.height = base.height;
-      const ctx = overlay.getContext("2d"); if (ctx) await drawElements(ctx, overlay.width, overlay.height, scale, focusMode ? page.elements.filter((element) => element.type === "signature" || (element.type === "text" && element.originalText !== undefined)) : page.elements);
+      const ctx = overlay.getContext("2d"); if (ctx) await drawElements(ctx, overlay.width, overlay.height, scale, focusMode ? page.elements.filter((element) => element.type === "text" && element.originalText !== undefined) : page.elements);
       if (active) setLoading(false);
     };
     void render().catch(() => { if (active) setLoading(false); });
@@ -215,10 +232,10 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
   }, [source.id, source.pdf, page.id, page.sourcePageIndex, page.rotation, focusMode, nearViewport, pageRenderScale]);
   const place = (event: MouseEvent<HTMLDivElement>) => {
     if (!placementMode) return; const rect = baseCanvas.current?.getBoundingClientRect() || event.currentTarget.getBoundingClientRect();
-    onPlace({ x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)), y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)) }, page.id);
+    onPlace({ x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)), y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)) }, page.id, rect.width / rect.height);
   };
   const bounds = baseCanvas.current?.getBoundingClientRect();
-  const beginMove = (event: ReactPointerEvent<HTMLDivElement>, element: Extract<EditorElement, { type: "text" }>) => {
+  const beginMove = (event: ReactPointerEvent<HTMLDivElement>, element: Extract<EditorElement, { type: "text" | "signature" }>) => {
     if (editingTextId === element.id) return; event.preventDefault(); event.stopPropagation(); onSelectElement(element.id, page.id);
     const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return; const startX = event.clientX; const startY = event.clientY; const x = element.x; const y = element.y;
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -227,12 +244,21 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
     const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, point, page.id); setElementDraft(null); };
     window.addEventListener("pointermove", move); window.addEventListener("pointerup", end, { once: true });
   };
+  const beginResize = (event: ReactPointerEvent<HTMLButtonElement>, element: Extract<EditorElement, { type: "text" | "signature" }>) => {
+    event.preventDefault(); event.stopPropagation(); const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return;
+    const startW = element.width || .36; const startH = element.height || .2; const sx = event.clientX; const sy = event.clientY;
+    let size = { width: startW, height: startH }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size });
+    const move = (next: globalThis.PointerEvent) => { size = { width: Math.max(.025, Math.min(1 - element.x, startW + (next.clientX - sx) / rect.width)), height: Math.max(.02, Math.min(1 - element.y, startH + (next.clientY - sy) / rect.height)) }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); };
+    const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, size, page.id); setElementDraft(null); };
+    window.addEventListener("pointermove", move); window.addEventListener("pointerup", end, { once: true });
+  };
   return <div ref={stageRef} className={`page-preview-stage ${placementMode ? "placement-active" : ""}`} onClick={place} style={{ "--page-zoom": zoom / 100 } as React.CSSProperties}>
     <canvas ref={baseCanvas} className="page-preview-base" /><canvas ref={overlayCanvas} className="page-preview-overlay" />
     {focusMode && bounds && page.elements.filter((element): element is ExistingTextBlock => element.type === "text").map((element) => { const draft = elementDraft?.id === element.id ? elementDraft : element; const isOriginal = element.originalText !== undefined; const gridRowHeight = `${(element.gridLineHeight || element.fontSize * 1.4) * cssPageScale}px`; return <div key={element.id} className={`text-box-overlay ${isOriginal ? "pdf-original-text" : ""} ${selectedElementId === element.id ? "text-box-selected" : ""}`} style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${(draft.width || element.width || .36) * 100}%`, height: `${(draft.height || element.height || .2) * 100}%`, padding: element.widgetName ? 0 : undefined, fontFamily: element.fontFamily || "Arial", fontSize: `${element.fontSize * cssPageScale}px`, color: isOriginal && editingTextId !== element.id ? "transparent" : element.color, fontWeight: element.bold ? 700 : 400, fontStyle: element.italic ? "italic" : "normal", "--grid-row-height": gridRowHeight } as React.CSSProperties} onPointerDown={(event) => { if (!isOriginal) beginMove(event, element); else event.stopPropagation(); }} onClick={(event) => { event.stopPropagation(); onSelectElement(element.id, page.id); if (isOriginal) onEditText(element.id); }} onDoubleClick={(event) => { event.stopPropagation(); onEditText(element.id); }}>
       {editingTextId === element.id ? <textarea className={element.multiline ? "multiline-grid-editor" : ""} autoFocus rows={element.multiline ? 4 : 1} aria-multiline={Boolean(element.multiline)} defaultValue={element.text} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(element.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); }} /> : <span>{element.text}</span>}
       {!isOriginal && selectedElementId === element.id && <button className="text-box-resize" title={translate(language, "调整文字框大小")} onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return; const startW = element.width || .36; const startH = element.height || .2; const sx = event.clientX; const sy = event.clientY; let size = { width: startW, height: startH }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); const move = (e: globalThis.PointerEvent) => { size = { width: Math.max(.08, Math.min(1 - element.x, startW + (e.clientX - sx) / rect.width)), height: Math.max(.05, Math.min(1 - element.y, startH + (e.clientY - sy) / rect.height)) }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); }; const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, size, page.id); setElementDraft(null); }; window.addEventListener("pointermove", move); window.addEventListener("pointerup", end, { once: true }); }}>◢</button>}
     </div>; })}
+    {focusMode && bounds && page.elements.filter((element): element is Extract<EditorElement, { type: "signature" }> => element.type === "signature").map((element) => { const draft = elementDraft?.id === element.id ? elementDraft : element; return <div key={element.id} className={`signature-stamp-overlay ${selectedElementId === element.id ? "signature-stamp-selected" : ""}`} style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${(draft.width || element.width) * 100}%`, height: `${(draft.height || element.height) * 100}%` }} onPointerDown={(event) => beginMove(event, element)} onClick={(event) => { event.stopPropagation(); onSelectElement(element.id, page.id); }}><img src={element.dataUrl} alt={translate(language, "签名图片")}/>{selectedElementId === element.id && <button className="stamp-resize-handle" type="button" title={translate(language, "调整签名大小")} onPointerDown={(event) => beginResize(event, element)}>◢</button>}</div>; })}
      {focusMode && bounds && detectedText.filter((block) => !page.elements.some((element) => element.id === block.id)).map((block) => { const gridRowHeight = `${(block.gridLineHeight || block.fontSize * 1.4) * cssPageScale}px`; return <div key={block.id} className={`pdf-text-hitbox ${selectedElementId === block.id ? "pdf-text-hitbox-selected" : ""}`} style={{ left: `${block.x * 100}%`, top: `${block.y * 100}%`, width: `${block.width! * 100}%`, height: `${block.height! * 100}%`, fontFamily: block.fontFamily || "Arial", fontSize: `${block.fontSize * cssPageScale}px`, color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal", "--grid-row-height": gridRowHeight } as React.CSSProperties} onClick={(event) => { event.stopPropagation(); onSelectExisting(block); onEditText(block.id); }}>
        {editingTextId === block.id && <textarea className={block.multiline ? "multiline-grid-editor" : ""} autoFocus rows={block.multiline ? 4 : 1} aria-multiline={Boolean(block.multiline)} defaultValue={block.text} style={{ fontFamily: block.fontFamily || "Arial", fontSize: "inherit", color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal" }} onClick={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(block.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.value = block.text; event.currentTarget.blur(); } }} />}
      </div>; })}
@@ -295,6 +321,10 @@ export default function App() {
   const [textColor, setTextColor] = useState("#172235");
   const [signatureColor, setSignatureColor] = useState("#163f75");
   const [signatureData, setSignatureData] = useState("");
+  const [signatureImageFile, setSignatureImageFile] = useState<File | null>(null);
+  const [signatureImageData, setSignatureImageData] = useState("");
+  const [signatureImageSize, setSignatureImageSize] = useState({ width: 800, height: 300 });
+  const [removeLightImageBackground, setRemoveLightImageBackground] = useState(true);
   const [insertPosition, setInsertPosition] = useState("end");
   const [replacementSource, setReplacementSource] = useState("");
   const [replacementPages, setReplacementPages] = useState("all");
@@ -307,8 +337,15 @@ export default function App() {
   const fileInput = useRef<HTMLInputElement>(null);
   const originalInput = useRef<HTMLInputElement>(null);
   const replacementInput = useRef<HTMLInputElement>(null);
+  const signatureImageInput = useRef<HTMLInputElement>(null);
   const previewColumn = useRef<HTMLDivElement>(null);
   useEffect(() => { localStorage.setItem("pdf-workbench-language", language); document.documentElement.lang = language === "en" ? "en" : "zh-CN"; }, [language]);
+  useEffect(() => {
+    let active = true;
+    if (!signatureImageFile) { setSignatureImageData(""); return () => { active = false; }; }
+    void prepareSignatureImage(signatureImageFile, removeLightImageBackground).then((image) => { if (active) { setSignatureImageData(image.dataUrl); setSignatureImageSize({ width: image.width, height: image.height }); setSignatureData(""); setPlacementMode("signature"); setError(""); } }).catch((reason: unknown) => { if (active) setError(reason instanceof Error ? reason.message : t("签名图片处理失败。")); });
+    return () => { active = false; };
+  }, [signatureImageFile, removeLightImageBackground]);
   useEffect(() => { if (!sidebarOpen) return; const close = (event: KeyboardEvent) => { if (event.key === "Escape") setSidebarOpen(false); }; window.addEventListener("keydown", close); return () => window.removeEventListener("keydown", close); }, [sidebarOpen]);
   useEffect(() => { if (!clearDialogOpen || busy) return; const close = (event: KeyboardEvent) => { if (event.key === "Escape") setClearDialogOpen(false); }; window.addEventListener("keydown", close); return () => window.removeEventListener("keydown", close); }, [clearDialogOpen, busy]);
   const t = (text: string) => translate(language, text);
@@ -411,7 +448,7 @@ export default function App() {
     setStatus(translateFormat(language, "已用 {count} 个来源页面替换选中内容。", { count: replacement.length }));
   };
 
-  const placeElement = (point: { x: number; y: number }, targetPageId = activePage?.id) => {
+  const placeElement = (point: { x: number; y: number }, targetPageId = activePage?.id, pageAspect = 1) => {
     const targetPage = pagesRef.current.find((page) => page.id === targetPageId);
     if (!targetPage || !placementMode) return;
     let element: EditorElement;
@@ -419,8 +456,11 @@ export default function App() {
       if (!textValue.trim()) { setError(t("请先输入要添加的文字。")); setPlacementMode(null); return; }
       element = { id: uid(), type: "text", ...point, width: .36, height: .2, text: textValue, fontSize: textSize, color: textColor, fontFamily, bold, italic };
     } else {
-      if (!signatureData) { setError(t("请先在签名板上绘制签名。")); setPlacementMode(null); return; }
-      element = { id: uid(), type: "signature", ...point, width: 0.28, dataUrl: signatureData };
+      const dataUrl = signatureData || signatureImageData;
+      if (!dataUrl) { setError(t("请先上传图片或在签名板上绘制签名。")); setPlacementMode(null); return; }
+      const width = 0.28; const imageAspect = signatureImageSize.height / signatureImageSize.width;
+      const height = Math.min(.35, width * imageAspect / Math.max(.1, pageAspect));
+      element = { id: uid(), type: "signature", ...point, width, height, dataUrl };
     }
     setPagesAndDirty(pagesRef.current.map((page) => page.id === targetPage.id ? { ...page, elements: [...page.elements, element] } : page));
     setActivePageId(targetPage.id);
@@ -436,6 +476,13 @@ export default function App() {
       if (!alreadyTracked && selectedExisting?.id === id) return { ...page, elements: [...page.elements, { ...selectedExisting, pageId: targetPageId, ...patch }] };
       return { ...page, elements: page.elements.map((element) => element.id === id && element.type === "text" ? { ...element, ...patch } : element) };
     }), record);
+  };
+  const updateWorkspaceElement = (id: string, patch: Partial<EditorElement>, pageId: string) => {
+    setPagesAndDirty(pagesRef.current.map((page) => page.id === pageId ? { ...page, elements: page.elements.map((element) => element.id === id ? { ...element, ...patch } as EditorElement : element) } : page));
+  };
+  const handleSignatureDraw = (dataUrl: string) => {
+    setSignatureData(dataUrl); setSignatureImageFile(null); setSignatureImageData("");
+    const image = new Image(); image.onload = () => setSignatureImageSize({ width: image.naturalWidth, height: image.naturalHeight }); image.src = dataUrl;
   };
   const removeSelectedElement = () => {
     if (!selectedElementId) return;
@@ -500,7 +547,7 @@ export default function App() {
   };
   const clearWorkspace = () => {
     pagesRef.current = []; setPages([]); setSources([]); setSelected([]); setActivePageId("");
-    setSelectedElementId(""); setSelectedExisting(null); setEditingTextId(""); setPlacementMode(null); setTextValue(""); setSignatureData("");
+    setSelectedElementId(""); setSelectedExisting(null); setEditingTextId(""); setPlacementMode(null); setTextValue(""); setSignatureData(""); setSignatureImageFile(null); setSignatureImageData("");
     setTextSize(14); setTextColor("#172235"); setFontFamily("Arial"); setBold(false); setItalic(false); setSignatureColor("#163f75"); setZoom(100); setWordLayoutMode("layout");
     setFocusMode(false); setShowPages(false); setTool("merge"); setReplacementSource(""); setReplacementPages("all"); setInsertPosition("end");
     pastRef.current = []; setPast([]); futureRef.current = []; setFuture([]);
@@ -623,15 +670,15 @@ export default function App() {
   };
   const renderPagePreview = (workspacePage: WorkspacePage) => {
     const source = sourceById.get(workspacePage.sourceId);
-    return source ? <PagePreview source={source} page={workspacePage} placementMode={placementMode} onPlace={placeElement} focusMode={focusMode} selectedElementId={selectedElementId} editingTextId={editingTextId} onSelectElement={handleSelectElement} onSelectExisting={handleSelectExisting} onEditText={setEditingTextId} onCommitText={handleCommitText} onUpdateElement={(id, patch, pageId) => updateTextElement(id, patch, true, pageId)} zoom={zoom} /> : null;
+    return source ? <PagePreview source={source} page={workspacePage} placementMode={placementMode} onPlace={placeElement} focusMode={focusMode} selectedElementId={selectedElementId} editingTextId={editingTextId} onSelectElement={handleSelectElement} onSelectExisting={handleSelectExisting} onEditText={setEditingTextId} onCommitText={handleCommitText} onUpdateElement={updateWorkspaceElement} zoom={zoom} /> : null;
   };
-  const focusEditorToolbar = <div className="focus-toolbar"><button className={`button ${placementMode === "text" ? "button-primary" : "button-outline"}`} disabled={!textValue.trim()} onClick={() => setPlacementMode(placementMode === "text" ? null : "text")}>＋ {t("添加文字框")}</button><input className="new-text-content" aria-label={t("新文字内容")} value={textValue} onChange={(event) => setTextValue(event.target.value)} placeholder={t("输入要放到 PDF 上的文字")} /><select aria-label={t("选中文字字体")} value={fontFamily} onChange={(event) => { setFontFamily(event.target.value); applySelectedTextStyle({ fontFamily: event.target.value }); }}><option>Arial</option><option>Georgia</option><option>Times New Roman</option><option>Courier New</option></select><label>{t("字号")}<input aria-label={t("选中文字字号")} type="number" min="6" max="96" step="1" value={textSizeInput} onChange={(event) => setTextSizeInput(event.target.value)} onBlur={() => { const parsed = Number(textSizeInput); const value = Number.isFinite(parsed) && parsed > 0 ? Math.max(6, Math.min(96, parsed)) : textSize; setTextSize(value); setTextSizeInput(String(value)); applySelectedTextStyle({ fontSize: value }); }} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label><label>{t("颜色")}<input aria-label={t("选中文字颜色")} type="color" value={textColor} onChange={(event) => { setTextColor(event.target.value); applySelectedTextStyle({ color: event.target.value }); }} /></label><button className={`button button-small ${bold ? "button-primary" : "button-outline"}`} title={t("应用到选中的 PDF 文字或文字框")} disabled={!selectedElementId} onClick={() => { const value = !bold; setBold(value); applySelectedTextStyle({ bold: value }); }}><b>B</b></button><button className={`button button-small ${italic ? "button-primary" : "button-outline"}`} title={t("应用到选中的 PDF 文字或文字框")} disabled={!selectedElementId} onClick={() => { const value = !italic; setItalic(value); applySelectedTextStyle({ italic: value }); }}><i>I</i></button><button className="button button-outline" disabled={!selectedElementId} onClick={removeSelectedElement}>{t("删除选中内容")}</button><button className={`button button-outline ${placementMode === "signature" ? "button-primary" : ""}`} onClick={() => setPlacementMode(placementMode === "signature" ? null : "signature")}>{t("签名")}</button><small className="existing-text-help">{selectedElementId ? t("样式会应用到当前选中的 PDF 文字") : t("先单击 PDF 文字或文字框，再调整字体、字号和颜色")}</small><button className="button button-primary" onClick={() => { setFocusMode(false); setShowPages(false); setPlacementMode(null); setTool("organize"); }}>{t("完成")}</button></div>;
+  const focusEditorToolbar = <div className="focus-toolbar"><button className={`button ${placementMode === "text" ? "button-primary" : "button-outline"}`} disabled={!textValue.trim()} onClick={() => setPlacementMode(placementMode === "text" ? null : "text")}>＋ {t("添加文字框")}</button><input className="new-text-content" aria-label={t("新文字内容")} value={textValue} onChange={(event) => setTextValue(event.target.value)} placeholder={t("输入要放到 PDF 上的文字")} /><select aria-label={t("选中文字字体")} value={fontFamily} onChange={(event) => { setFontFamily(event.target.value); applySelectedTextStyle({ fontFamily: event.target.value }); }}><option>Arial</option><option>Georgia</option><option>Times New Roman</option><option>Courier New</option></select><label>{t("字号")}<input aria-label={t("选中文字字号")} type="number" min="6" max="96" step="1" value={textSizeInput} onChange={(event) => setTextSizeInput(event.target.value)} onBlur={() => { const parsed = Number(textSizeInput); const value = Number.isFinite(parsed) && parsed > 0 ? Math.max(6, Math.min(96, parsed)) : textSize; setTextSize(value); setTextSizeInput(String(value)); applySelectedTextStyle({ fontSize: value }); }} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label><label>{t("颜色")}<input aria-label={t("选中文字颜色")} type="color" value={textColor} onChange={(event) => { setTextColor(event.target.value); applySelectedTextStyle({ color: event.target.value }); }} /></label><button className={`button button-small ${bold ? "button-primary" : "button-outline"}`} title={t("应用到选中的 PDF 文字或文字框")} disabled={!selectedElementId} onClick={() => { const value = !bold; setBold(value); applySelectedTextStyle({ bold: value }); }}><b>B</b></button><button className={`button button-small ${italic ? "button-primary" : "button-outline"}`} title={t("应用到选中的 PDF 文字或文字框")} disabled={!selectedElementId} onClick={() => { const value = !italic; setItalic(value); applySelectedTextStyle({ italic: value }); }}><i>I</i></button><button className="button button-outline" disabled={!selectedElementId} onClick={removeSelectedElement}>{t("删除选中内容")}</button><button className={`button button-outline ${placementMode === "signature" ? "button-primary" : ""}`} onClick={() => setPlacementMode(placementMode === "signature" ? null : "signature")}>{t("签名")}</button><button className="button button-outline" onClick={() => signatureImageInput.current?.click()}>＋ {t("上传签名图片")}</button><label className="stamp-background-toggle"><input type="checkbox" checked={removeLightImageBackground} onChange={(event) => setRemoveLightImageBackground(event.target.checked)} />{t("去除浅色背景")}</label><small className="existing-text-help">{selectedElementId ? t("样式会应用到当前选中的 PDF 文字") : t("先单击 PDF 文字或文字框，再调整字体、字号和颜色")}</small><button className="button button-primary" onClick={() => { setFocusMode(false); setShowPages(false); setPlacementMode(null); setTool("organize"); }}>{t("完成")}</button></div>;
 
   const tools: Tool[] = ["merge", "replace", "rotate", "organize", "editText", "pdfToWord", "batch"];
   return <LanguageContext.Provider value={language}><div className="app-shell unified-shell" onDragOver={(event) => event.preventDefault()} onDrop={onRootDrop}>
     <input ref={fileInput} type="file" accept="application/pdf,.pdf,.doc,.docx,.odt,.rtf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" multiple onChange={onInputChange} hidden />
     <input ref={originalInput} type="file" accept="application/pdf,.pdf" onChange={(event) => { const file = event.target.files?.[0]; if (file) void addFiles([file]); event.target.value = ""; }} hidden />
-    <input ref={replacementInput} type="file" accept="application/pdf,.pdf" onChange={onReplacementInputChange} hidden />
+    <input ref={replacementInput} type="file" accept="application/pdf,.pdf" onChange={onReplacementInputChange} hidden /><input ref={signatureImageInput} type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg" onChange={(event) => { const file = event.target.files?.[0]; if (file) { setSignatureImageFile(file); setSignatureData(""); setError(""); } event.target.value = ""; }} hidden />
     {clearDialogOpen && <div className="clear-dialog-backdrop"><section className="clear-dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-dialog-title" aria-describedby="clear-dialog-description"><div className="clear-dialog-icon">!</div><h2 id="clear-dialog-title">{t("你有尚未保存的更改。清空工作区前要先保存吗？")}</h2><p id="clear-dialog-description">{t("保存并清空会先生成经过校验的 PDF 副本；保存被取消或失败时，当前工作区会保留。")}</p>{!pages.length && <p className="clear-dialog-note">{t("当前工作区没有页面，无法另存为 PDF；可选择不保存并清空，或取消。")}</p>}{busy && status && <p className="clear-dialog-progress"><span className="spinner" />{status}</p>}{error && <p className="clear-dialog-error" role="alert">{error}</p>}<div className="clear-dialog-actions"><button className="button button-outline" autoFocus disabled={busy} onClick={() => setClearDialogOpen(false)}>{t("取消")}</button><button className="button button-outline clear-discard-button" disabled={busy} onClick={clearWorkspace}>{t("不保存")}</button><button className="button button-primary" disabled={busy || !pages.length} onClick={() => void saveAndClearWorkspace()}>{busy ? t("正在保存…") : t("保存并清空")}</button></div></section></div>}
     {sidebarOpen && <button className="sidebar-overlay" aria-label={t("关闭导航菜单")} onClick={() => setSidebarOpen(false)} />}
     <aside className={`sidebar ${sidebarOpen ? "sidebar-open" : ""}`}>
@@ -669,12 +716,12 @@ export default function App() {
             <div className={`workspace-preview-column ${focusMode ? "continuous-preview-column" : ""}`} ref={previewColumn}>
               {focusMode ? <>
                 {focusEditorToolbar}
-                {placementMode === "signature" && <div className="signature-focus"><label>{t("笔迹颜色")}<input type="color" value={signatureColor} onChange={(event) => setSignatureColor(event.target.value)} /></label><SignaturePad color={signatureColor} onChange={setSignatureData} /><span>{signatureData ? t("点击页面放置签名") : t("先在签名板上绘制签名")}</span></div>}
+                {placementMode === "signature" && <div className="signature-focus"><label>{t("笔迹颜色")}<input type="color" value={signatureColor} onChange={(event) => setSignatureColor(event.target.value)} /></label><SignaturePad color={signatureColor} onChange={handleSignatureDraw} /><span>{signatureData ? t("点击页面放置签名") : t("先在签名板上绘制签名")}</span></div>}
                 <div className="continuous-page-flow">{pages.map((workspacePage, index) => <article className="continuous-page-card" key={workspacePage.id}><div className="continuous-page-label">{translateFormat(language, "第 {page} 页", { page: index + 1 })}</div>{renderPagePreview(workspacePage)}</article>)}</div>
               </> : activePage && activeSource ? <>
                 <div className="preview-editor-heading"><div><strong>{translateFormat(language, "第 {page} 页预览", { page: pages.findIndex((page) => page.id === activePage.id) + 1 })}</strong><span>{translateFormat(language, "{count} 个元素", { count: activePage.elements.length })}</span></div><div className="preview-pager"><button className="button button-small button-outline" disabled={pages.indexOf(activePage) <= 0} onClick={() => { setActivePageId(pages[Math.max(0, pages.indexOf(activePage) - 1)].id); setSelectedElementId(""); setSelectedExisting(null); setEditingTextId(""); }}>‹</button><button className="button button-small button-outline" disabled={pages.indexOf(activePage) >= pages.length - 1} onClick={() => { setActivePageId(pages[Math.min(pages.length - 1, pages.indexOf(activePage) + 1)].id); setSelectedElementId(""); setSelectedExisting(null); setEditingTextId(""); }}>›</button><label className="zoom-control">{zoom}%<input aria-label={t("缩放")} type="range" min="60" max="160" step="10" value={zoom} onChange={(event) => setZoom(Number(event.target.value))} /></label></div></div>
                 {renderPagePreview(activePage)}
-                <div className="page-editor-toolbar"><div className="editor-tool-tabs"><button className={tool === "rotate" ? "active" : ""} onClick={() => setTool("rotate")}>⟳ {t("旋转")}</button><button className="active" onClick={() => { setTool("editText"); setFocusMode(true); }}>{t("编辑文字")}</button><button className={placementMode === "signature" ? "active" : ""} onClick={() => setPlacementMode(placementMode === "signature" ? null : "signature")}>{t("签名")}</button></div>{placementMode === "signature" && <div className="editor-tool-controls"><label>{t("笔迹颜色")}<input type="color" value={signatureColor} onChange={(event) => setSignatureColor(event.target.value)} /></label><SignaturePad color={signatureColor} onChange={setSignatureData} /><button className="button button-primary full-button" disabled={!signatureData} onClick={() => setPlacementMode("signature")}>{t("点击页面放置签名")}</button></div>}</div>
+                <div className="page-editor-toolbar"><div className="editor-tool-tabs"><button className={tool === "rotate" ? "active" : ""} onClick={() => setTool("rotate")}>⟳ {t("旋转")}</button><button className="active" onClick={() => { setTool("editText"); setFocusMode(true); }}>{t("编辑文字")}</button><button className={placementMode === "signature" ? "active" : ""} onClick={() => setPlacementMode(placementMode === "signature" ? null : "signature")}>{t("签名")}</button></div>{placementMode === "signature" && <div className="editor-tool-controls"><label>{t("笔迹颜色")}<input type="color" value={signatureColor} onChange={(event) => setSignatureColor(event.target.value)} /></label><SignaturePad color={signatureColor} onChange={handleSignatureDraw} /><button className="button button-primary full-button" disabled={!signatureData} onClick={() => setPlacementMode("signature")}>{t("点击页面放置签名")}</button></div>}</div>
               </> : <div className="preview-editor-empty">{t("选择一个页面查看放大预览。")}</div>}
             </div>
           </div>
