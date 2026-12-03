@@ -10,7 +10,7 @@ type LocalFileHandle = { name: string; getFile(): Promise<File>; createWritable(
 type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { description: string; accept: Record<string, string[]> }[]; multiple?: boolean }) => Promise<LocalFileHandle[]>; showSaveFilePicker?: (options?: { suggestedName?: string; types?: { description: string; accept: Record<string, string[]> }[] }) => Promise<LocalFileHandle> };
 type SourcePdf = { id: string; file: File; pdf: PDFDocumentProxy; handle?: LocalFileHandle };
 type EditorElement =
-  | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean; originalText?: string; widgetName?: string; widgetRect?: [number, number, number, number]; pageId?: string }
+  | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean; originalText?: string; widgetName?: string; widgetRect?: [number, number, number, number]; centerVertically?: boolean; pageId?: string }
   | { id: string; type: "signature"; x: number; y: number; width: number; dataUrl: string };
 type ExistingTextBlock = Extract<EditorElement, { type: "text" }>;
 type WorkspacePage = { id: string; sourceId: string; sourcePageIndex: number; rotation: number; elements: EditorElement[] };
@@ -70,11 +70,11 @@ function drawElements(ctx: CanvasRenderingContext2D, width: number, height: numb
     if (element.type === "text") {
       const x = element.x * width; const y = element.y * height; const maxWidth = (element.width || .36) * width; const boxHeight = (element.height || .2) * height;
       if (element.originalText !== undefined) { ctx.save(); ctx.fillStyle = "#ffffff"; ctx.fillRect(x, y, maxWidth, boxHeight); ctx.restore(); }
-      ctx.fillStyle = element.color; ctx.font = `${element.italic ? "italic " : ""}${element.bold ? "bold " : ""}${element.fontSize * scale}px "${element.fontFamily || "Arial"}", sans-serif`; ctx.textBaseline = "top";
+      ctx.fillStyle = element.color; ctx.font = `${element.italic ? "italic " : ""}${element.bold ? "bold " : ""}${element.fontSize * scale}px "${element.fontFamily || "Arial"}", sans-serif`; ctx.textBaseline = element.centerVertically ? "middle" : "top";
       const lineHeight = element.fontSize * scale * 1.25;
       ctx.save(); ctx.beginPath(); ctx.rect(x, y, maxWidth, boxHeight); ctx.clip();
       let row = 0;
-      for (const paragraph of element.text.split("\n")) { let line = ""; for (const character of paragraph) { const next = line + character; if (line && ctx.measureText(next).width > maxWidth) { ctx.fillText(line, x, y + row++ * lineHeight); line = character; } else line = next; } ctx.fillText(line, x, y + row++ * lineHeight); }
+      for (const paragraph of element.text.split("\n")) { let line = ""; for (const character of paragraph) { const next = line + character; if (line && ctx.measureText(next).width > maxWidth) { ctx.fillText(line, x, y + (element.centerVertically ? boxHeight / 2 : row * lineHeight)); row += 1; line = character; } else line = next; } ctx.fillText(line, x, y + (element.centerVertically ? boxHeight / 2 : row * lineHeight)); row += 1; }
       ctx.restore();
     } else {
       const image = new Image();
@@ -131,7 +131,7 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
         blocks.push({ id: `pdf-text-${page.id}-${index}`, pageId: page.id, type: "text", x: x / viewport.width, y: y / viewport.height, width: Math.max(.012, Math.min(1 - x / viewport.width, (item.width || height) / viewport.width)), height: Math.max(.008, Math.min(1 - y / viewport.height, height * 1.35 / viewport.height)), text: item.str, originalText: item.str, fontSize: Math.max(6, height), fontFamily: family, color: "#111111", bold: /bold|black|heavy|demi/i.test(fontName), italic: /italic|oblique/i.test(fontName) });
       });
       const annotations = await pdfPage.getAnnotations({ intent: "display" });
-      annotations.forEach((annotation: { subtype?: string; fieldType?: string; fieldName?: string; fieldValue?: unknown; rect?: number[] }, index: number) => {
+      annotations.forEach((annotation: { subtype?: string; fieldType?: string; fieldName?: string; fieldValue?: unknown; rect?: number[]; defaultAppearanceData?: { fontSize?: number; fontName?: string; fontColor?: number[] } }, index: number) => {
         if (annotation.subtype !== "Widget" || !annotation.rect || !["Tx", "Ch"].includes(annotation.fieldType || "")) return;
         const first = viewport.convertToViewportPoint(annotation.rect[0], annotation.rect[1]);
         const second = viewport.convertToViewportPoint(annotation.rect[2], annotation.rect[3]);
@@ -139,7 +139,12 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
         const width = Math.max(8, Math.abs(second[0] - first[0])); const height = Math.max(8, Math.abs(second[1] - first[1]));
         const name = annotation.fieldName || `field-${index}`;
         const value = typeof annotation.fieldValue === "string" ? annotation.fieldValue : "";
-        blocks.push({ id: `pdf-widget-${page.id}-${name}`, pageId: page.id, type: "text", x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, text: value, originalText: value, fontSize: Math.max(8, Math.min(18, height * .58)), fontFamily: "Arial", color: "#111111", widgetName: name, widgetRect: annotation.rect as [number, number, number, number] });
+        const appearance = annotation.defaultAppearanceData;
+        const colorValues = appearance?.fontColor;
+        const widgetColor = colorValues?.length === 3 ? `#${colorValues.map((channel) => Math.round(Math.max(0, Math.min(255, channel <= 1 ? channel * 255 : channel))).toString(16).padStart(2, "0")).join("")}` : "#111111";
+        const widgetFont = appearance?.fontName || "";
+        const widgetFamily = /times|serif/i.test(widgetFont) ? "Times New Roman" : /courier|mono/i.test(widgetFont) ? "Courier New" : "Arial";
+        blocks.push({ id: `pdf-widget-${page.id}-${name}`, pageId: page.id, type: "text", x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, text: value, originalText: value, fontSize: appearance?.fontSize || Math.max(8, Math.min(18, height * .58)), fontFamily: widgetFamily, color: widgetColor, centerVertically: true, widgetName: name, widgetRect: annotation.rect as [number, number, number, number] });
       });
       if (active) setDetectedText(blocks);
     };
