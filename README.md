@@ -13,7 +13,7 @@ A local PDF page management app with a React/TypeScript interface and a Python p
 - **Batch replacement:** Apply one replacement rule to multiple target PDFs, validate each result, and download a ZIP with a processing manifest.
 - **Templates:** Save reusable page rules and source filenames in this browser. PDF contents are never stored in a template.
 - **PDF to editable Word:** Export the current ordered workspace pages as a DOCX using browser-side PDF.js text extraction and the `docx` library. Layout mode reconstructs text lines, approximate indentation, heading levels, and available font styling; plain-flow mode joins nearby lines. Text remains selectable and editable in Word.
-- **Text editing focus mode:** Add, move, resize, and style text boxes on the current PDF page. These annotations stay in the shared workspace and are included in PDF exports.
+- **Text editing focus mode:** Edit existing PDF text and add, move, resize, and style text boxes in an immersive continuous-scroll document view. Page previews load as they approach the viewport, and edits stay aligned with their page and are included in PDF exports.
 - **Edit existing PDF text and fields:** Click selectable PDF text or text/combo form fields in Edit Text mode. Changes are tracked for undo/redo and saved by covering the old content and drawing the replacement in place.
 - **Output validation:** Reopen generated PDFs and verify page count and page structure before download.
 - **Replace and Undo:** For page replacement, rotation, and merging, open the target PDF with the file picker to enable direct replacement. For merging, choose one of the input PDFs as the target. Original bytes are held in a session undo stack and can be restored after replacement. Save As remains available.

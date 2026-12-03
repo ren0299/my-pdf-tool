@@ -10,7 +10,7 @@ type LocalFileHandle = { name: string; getFile(): Promise<File>; createWritable(
 type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { description: string; accept: Record<string, string[]> }[]; multiple?: boolean }) => Promise<LocalFileHandle[]>; showSaveFilePicker?: (options?: { suggestedName?: string; types?: { description: string; accept: Record<string, string[]> }[] }) => Promise<LocalFileHandle> };
 type SourcePdf = { id: string; file: File; pdf: PDFDocumentProxy; handle?: LocalFileHandle };
 type EditorElement =
-  | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean; originalText?: string; widgetName?: string }
+  | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean; originalText?: string; widgetName?: string; pageId?: string }
   | { id: string; type: "signature"; x: number; y: number; width: number; dataUrl: string };
 type ExistingTextBlock = Extract<EditorElement, { type: "text" }>;
 type WorkspacePage = { id: string; sourceId: string; sourcePageIndex: number; rotation: number; elements: EditorElement[] };
@@ -84,15 +84,24 @@ function drawElements(ctx: CanvasRenderingContext2D, width: number, height: numb
   return Promise.all(images);
 }
 
-function PagePreview({ source, page, placementMode, onPlace, focusMode, selectedElementId, editingTextId, onSelectElement, onSelectExisting, onEditText, onCommitText, onUpdateElement, zoom }: { source: SourcePdf; page: WorkspacePage; placementMode: "text" | "signature" | null; onPlace: (point: { x: number; y: number }) => void; focusMode: boolean; selectedElementId: string; editingTextId: string; onSelectElement: (id: string) => void; onSelectExisting: (block: ExistingTextBlock) => void; onEditText: (id: string) => void; onCommitText: (id: string, text: string) => void; onUpdateElement: (id: string, values: Partial<ExistingTextBlock>) => void; zoom: number }) {
+function PagePreview({ source, page, placementMode, onPlace, focusMode, selectedElementId, editingTextId, onSelectElement, onSelectExisting, onEditText, onCommitText, onUpdateElement, zoom }: { source: SourcePdf; page: WorkspacePage; placementMode: "text" | "signature" | null; onPlace: (point: { x: number; y: number }, pageId: string) => void; focusMode: boolean; selectedElementId: string; editingTextId: string; onSelectElement: (id: string, pageId: string) => void; onSelectExisting: (block: ExistingTextBlock) => void; onEditText: (id: string) => void; onCommitText: (id: string, text: string, pageId: string) => void; onUpdateElement: (id: string, values: Partial<ExistingTextBlock>, pageId: string) => void; zoom: number }) {
   const language = useContext(LanguageContext);
   const baseCanvas = useRef<HTMLCanvasElement>(null); const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const [loading, setLoading] = useState(true);
+  const [nearViewport, setNearViewport] = useState(false);
+  const stageRef = useRef<HTMLDivElement>(null);
   const [elementDraft, setElementDraft] = useState<{ id: string; x: number; y: number; width?: number; height?: number } | null>(null);
   const [detectedText, setDetectedText] = useState<ExistingTextBlock[]>([]);
   useEffect(() => {
+    const node = stageRef.current;
+    if (!node || !("IntersectionObserver" in window)) { setNearViewport(true); return; }
+    const observer = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) { setNearViewport(true); observer.disconnect(); } }, { rootMargin: "700px 0px" });
+    observer.observe(node); return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
     let active = true; setLoading(true);
     const render = async () => {
+      if (!nearViewport) return;
       const base = baseCanvas.current; const overlay = overlayCanvas.current; if (!base || !overlay) return;
       const { scale } = await drawPdfPage(source.pdf, page.sourcePageIndex + 1, base, page.rotation, 760);
       overlay.width = base.width; overlay.height = base.height;
@@ -101,10 +110,10 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
     };
     void render().catch(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [source.pdf, page.sourcePageIndex, page.rotation, page.elements, focusMode]);
+  }, [source.pdf, page.sourcePageIndex, page.rotation, page.elements, focusMode, nearViewport]);
   useEffect(() => {
     let active = true;
-    if (!focusMode) { setDetectedText([]); return () => { active = false; }; }
+    if (!focusMode || !nearViewport) { setDetectedText([]); return () => { active = false; }; }
     const detect = async () => {
       const pdfPage = await source.pdf.getPage(page.sourcePageIndex + 1);
       const rotation = ((pdfPage.rotate + page.rotation) % 360 + 360) % 360;
@@ -119,7 +128,7 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
         const fontInfo = content.styles[item.fontName];
         const fontName = `${fontInfo?.fontFamily || ""} ${item.fontName || ""}`;
         const family = /serif/i.test(fontName) && !/sans/i.test(fontName) ? "Times New Roman" : /mono|courier/i.test(fontName) ? "Courier New" : "Arial";
-        blocks.push({ id: `pdf-text-${source.id}-${page.sourcePageIndex}-${index}`, type: "text", x: x / viewport.width, y: y / viewport.height, width: Math.max(.012, Math.min(1 - x / viewport.width, (item.width || height) / viewport.width)), height: Math.max(.008, Math.min(1 - y / viewport.height, height * 1.35 / viewport.height)), text: item.str, originalText: item.str, fontSize: Math.max(6, height), fontFamily: family, color: "#111111", bold: /bold|black|heavy|demi/i.test(fontName), italic: /italic|oblique/i.test(fontName) });
+        blocks.push({ id: `pdf-text-${page.id}-${index}`, pageId: page.id, type: "text", x: x / viewport.width, y: y / viewport.height, width: Math.max(.012, Math.min(1 - x / viewport.width, (item.width || height) / viewport.width)), height: Math.max(.008, Math.min(1 - y / viewport.height, height * 1.35 / viewport.height)), text: item.str, originalText: item.str, fontSize: Math.max(6, height), fontFamily: family, color: "#111111", bold: /bold|black|heavy|demi/i.test(fontName), italic: /italic|oblique/i.test(fontName) });
       });
       const annotations = await pdfPage.getAnnotations({ intent: "display" });
       annotations.forEach((annotation: { subtype?: string; fieldType?: string; fieldName?: string; fieldValue?: unknown; rect?: number[] }, index: number) => {
@@ -130,35 +139,35 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
         const width = Math.max(8, Math.abs(second[0] - first[0])); const height = Math.max(8, Math.abs(second[1] - first[1]));
         const name = annotation.fieldName || `field-${index}`;
         const value = typeof annotation.fieldValue === "string" ? annotation.fieldValue : "";
-        blocks.push({ id: `pdf-widget-${source.id}-${page.sourcePageIndex}-${name}`, type: "text", x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, text: value, originalText: value, fontSize: Math.max(8, Math.min(18, height * .58)), fontFamily: "Arial", color: "#111111", widgetName: name });
+        blocks.push({ id: `pdf-widget-${page.id}-${name}`, pageId: page.id, type: "text", x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, text: value, originalText: value, fontSize: Math.max(8, Math.min(18, height * .58)), fontFamily: "Arial", color: "#111111", widgetName: name });
       });
       if (active) setDetectedText(blocks);
     };
     void detect().catch(() => { if (active) setDetectedText([]); });
     return () => { active = false; };
-  }, [source.id, source.pdf, page.sourcePageIndex, page.rotation, focusMode]);
+  }, [source.id, source.pdf, page.id, page.sourcePageIndex, page.rotation, focusMode, nearViewport]);
   const place = (event: MouseEvent<HTMLDivElement>) => {
     if (!placementMode) return; const rect = baseCanvas.current?.getBoundingClientRect() || event.currentTarget.getBoundingClientRect();
-    onPlace({ x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)), y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)) });
+    onPlace({ x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)), y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)) }, page.id);
   };
   const bounds = baseCanvas.current?.getBoundingClientRect();
   const beginMove = (event: ReactPointerEvent<HTMLDivElement>, element: Extract<EditorElement, { type: "text" }>) => {
-    if (editingTextId === element.id) return; event.preventDefault(); event.stopPropagation(); onSelectElement(element.id);
+    if (editingTextId === element.id) return; event.preventDefault(); event.stopPropagation(); onSelectElement(element.id, page.id);
     const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return; const startX = event.clientX; const startY = event.clientY; const x = element.x; const y = element.y;
     event.currentTarget.setPointerCapture(event.pointerId);
     let point = { x, y }; setElementDraft({ id: element.id, ...point });
     const move = (next: globalThis.PointerEvent) => { point = { x: Math.max(0, Math.min(1 - (element.width || .36), x + (next.clientX - startX) / rect.width)), y: Math.max(0, Math.min(1 - (element.height || .2), y + (next.clientY - startY) / rect.height)) }; setElementDraft({ id: element.id, ...point }); };
-    const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, point); setElementDraft(null); };
+    const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, point, page.id); setElementDraft(null); };
     window.addEventListener("pointermove", move); window.addEventListener("pointerup", end, { once: true });
   };
-  return <div className={`page-preview-stage ${placementMode ? "placement-active" : ""}`} onClick={place} style={{ "--page-zoom": zoom / 100 } as React.CSSProperties}>
+  return <div ref={stageRef} className={`page-preview-stage ${placementMode ? "placement-active" : ""}`} onClick={place} style={{ "--page-zoom": zoom / 100 } as React.CSSProperties}>
     <canvas ref={baseCanvas} className="page-preview-base" /><canvas ref={overlayCanvas} className="page-preview-overlay" />
-    {focusMode && bounds && page.elements.filter((element): element is ExistingTextBlock => element.type === "text").map((element) => { const draft = elementDraft?.id === element.id ? elementDraft : element; const isOriginal = element.originalText !== undefined; return <div key={element.id} className={`text-box-overlay ${isOriginal ? "pdf-original-text" : ""} ${selectedElementId === element.id ? "text-box-selected" : ""}`} style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${(draft.width || element.width || .36) * 100}%`, height: `${(draft.height || element.height || .2) * 100}%`, fontFamily: element.fontFamily || "Arial", fontSize: `calc(var(--page-zoom) * ${element.fontSize * 1.33}px)`, color: isOriginal && editingTextId !== element.id ? "transparent" : element.color, fontWeight: element.bold ? 700 : 400, fontStyle: element.italic ? "italic" : "normal" }} onPointerDown={(event) => { if (!isOriginal) beginMove(event, element); else event.stopPropagation(); }} onClick={(event) => { event.stopPropagation(); onSelectElement(element.id); if (isOriginal) onEditText(element.id); }} onDoubleClick={(event) => { event.stopPropagation(); onEditText(element.id); }}>
-      {editingTextId === element.id ? <textarea autoFocus defaultValue={element.text} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(element.id, event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); }} /> : <span>{element.text}</span>}
-      {!isOriginal && selectedElementId === element.id && <button className="text-box-resize" title={translate(language, "调整文字框大小")} onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return; const startW = element.width || .36; const startH = element.height || .2; const sx = event.clientX; const sy = event.clientY; let size = { width: startW, height: startH }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); const move = (e: globalThis.PointerEvent) => { size = { width: Math.max(.08, Math.min(1 - element.x, startW + (e.clientX - sx) / rect.width)), height: Math.max(.05, Math.min(1 - element.y, startH + (e.clientY - sy) / rect.height)) }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); }; const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, size); setElementDraft(null); }; window.addEventListener("pointermove", move); window.addEventListener("pointerup", end, { once: true }); }}>◢</button>}
+    {focusMode && bounds && page.elements.filter((element): element is ExistingTextBlock => element.type === "text").map((element) => { const draft = elementDraft?.id === element.id ? elementDraft : element; const isOriginal = element.originalText !== undefined; return <div key={element.id} className={`text-box-overlay ${isOriginal ? "pdf-original-text" : ""} ${selectedElementId === element.id ? "text-box-selected" : ""}`} style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${(draft.width || element.width || .36) * 100}%`, height: `${(draft.height || element.height || .2) * 100}%`, fontFamily: element.fontFamily || "Arial", fontSize: `calc(var(--page-zoom) * ${element.fontSize * 1.33}px)`, color: isOriginal && editingTextId !== element.id ? "transparent" : element.color, fontWeight: element.bold ? 700 : 400, fontStyle: element.italic ? "italic" : "normal" }} onPointerDown={(event) => { if (!isOriginal) beginMove(event, element); else event.stopPropagation(); }} onClick={(event) => { event.stopPropagation(); onSelectElement(element.id, page.id); if (isOriginal) onEditText(element.id); }} onDoubleClick={(event) => { event.stopPropagation(); onEditText(element.id); }}>
+      {editingTextId === element.id ? <textarea autoFocus defaultValue={element.text} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(element.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); }} /> : <span>{element.text}</span>}
+      {!isOriginal && selectedElementId === element.id && <button className="text-box-resize" title={translate(language, "调整文字框大小")} onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return; const startW = element.width || .36; const startH = element.height || .2; const sx = event.clientX; const sy = event.clientY; let size = { width: startW, height: startH }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); const move = (e: globalThis.PointerEvent) => { size = { width: Math.max(.08, Math.min(1 - element.x, startW + (e.clientX - sx) / rect.width)), height: Math.max(.05, Math.min(1 - element.y, startH + (e.clientY - sy) / rect.height)) }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); }; const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, size, page.id); setElementDraft(null); }; window.addEventListener("pointermove", move); window.addEventListener("pointerup", end, { once: true }); }}>◢</button>}
     </div>; })}
     {focusMode && bounds && detectedText.filter((block) => !page.elements.some((element) => element.id === block.id)).map((block) => <div key={block.id} className={`pdf-text-hitbox ${selectedElementId === block.id ? "pdf-text-hitbox-selected" : ""}`} style={{ left: `${block.x * 100}%`, top: `${block.y * 100}%`, width: `${block.width! * 100}%`, height: `${block.height! * 100}%`, fontSize: `calc(var(--page-zoom) * ${block.fontSize * 1.33}px)` }} onClick={(event) => { event.stopPropagation(); onSelectExisting(block); onEditText(block.id); }}>
-      {editingTextId === block.id && <textarea autoFocus defaultValue={block.text} onClick={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(block.id, event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.value = block.text; event.currentTarget.blur(); } }} />}
+      {editingTextId === block.id && <textarea autoFocus defaultValue={block.text} onClick={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(block.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.value = block.text; event.currentTarget.blur(); } }} />}
     </div>)}
     {loading && <span className="preview-loading">···</span>}
     {placementMode && <span className="placement-hint">{translate(language, placementMode === "text" ? "点击页面放置文字" : "点击页面放置签名")}</span>}
@@ -334,8 +343,9 @@ export default function App() {
     setStatus(translateFormat(language, "已用 {count} 个来源页面替换选中内容。", { count: replacement.length }));
   };
 
-  const placeElement = (point: { x: number; y: number }) => {
-    if (!activePage || !placementMode) return;
+  const placeElement = (point: { x: number; y: number }, targetPageId = activePage?.id) => {
+    const targetPage = pagesRef.current.find((page) => page.id === targetPageId);
+    if (!targetPage || !placementMode) return;
     let element: EditorElement;
     if (placementMode === "text") {
       if (!textValue.trim()) { setError(t("请先输入要添加的文字。")); setPlacementMode(null); return; }
@@ -344,26 +354,31 @@ export default function App() {
       if (!signatureData) { setError(t("请先在签名板上绘制签名。")); setPlacementMode(null); return; }
       element = { id: uid(), type: "signature", ...point, width: 0.28, dataUrl: signatureData };
     }
-    setPagesAndDirty(pagesRef.current.map((page) => page.id === activePage.id ? { ...page, elements: [...page.elements, element] } : page));
+    setPagesAndDirty(pagesRef.current.map((page) => page.id === targetPage.id ? { ...page, elements: [...page.elements, element] } : page));
+    setActivePageId(targetPage.id);
     if (element.type === "text") setSelectedElementId(element.id);
     setPlacementMode(null); setStatus(t(placementMode === "text" ? "文字已添加到页面。" : "签名已添加到页面。"));
   };
-  const updateTextElement = (id: string, patch: Partial<Extract<EditorElement, { type: "text" }>>, record = true) => {
-    if (!activePage) return;
+  const updateTextElement = (id: string, patch: Partial<ExistingTextBlock>, record = true, pageId?: string) => {
+    const targetPageId = pageId || selectedExisting?.pageId || activePage?.id;
+    if (!targetPageId) return;
     setPagesAndDirty(pagesRef.current.map((page) => {
-      if (page.id !== activePage.id) return page;
+      if (page.id !== targetPageId) return page;
       const alreadyTracked = page.elements.some((element) => element.id === id);
-      if (!alreadyTracked && selectedExisting?.id === id) return { ...page, elements: [...page.elements, { ...selectedExisting, ...patch }] };
+      if (!alreadyTracked && selectedExisting?.id === id) return { ...page, elements: [...page.elements, { ...selectedExisting, pageId: targetPageId, ...patch }] };
       return { ...page, elements: page.elements.map((element) => element.id === id && element.type === "text" ? { ...element, ...patch } : element) };
     }), record);
   };
   const removeSelectedElement = () => {
-    if (!activePage || !selectedElementId) return;
-    const existing = activePage.elements.find((element) => element.id === selectedElementId && element.type === "text");
+    if (!selectedElementId) return;
+    const targetPageId = selectedExisting?.pageId || activePage?.id;
+    const targetPage = pagesRef.current.find((page) => page.id === targetPageId);
+    if (!targetPage) return;
+    const existing = targetPage.elements.find((element) => element.id === selectedElementId && element.type === "text");
     if ((existing?.type === "text" && existing.originalText !== undefined) || selectedExisting?.id === selectedElementId) {
-      updateTextElement(selectedElementId, { text: "" }); setSelectedExisting(null); setSelectedElementId(""); setEditingTextId(""); return;
+      updateTextElement(selectedElementId, { text: "" }, true, targetPage.id); setSelectedExisting(null); setSelectedElementId(""); setEditingTextId(""); return;
     }
-    setPagesAndDirty(pagesRef.current.map((page) => page.id === activePage.id ? { ...page, elements: page.elements.filter((element) => element.id !== selectedElementId) } : page));
+    setPagesAndDirty(pagesRef.current.map((page) => page.id === targetPage.id ? { ...page, elements: page.elements.filter((element) => element.id !== selectedElementId) } : page));
     setSelectedElementId(""); setSelectedExisting(null); setEditingTextId("");
   };
   const renderElementOverlay = async (page: WorkspacePage, source: SourcePdf) => {
@@ -515,6 +530,27 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [busy, past.length, future.length, selectedElementId]);
 
+  const handleSelectElement = (id: string, pageId: string) => {
+    setActivePageId(pageId); setSelectedElementId(id); setSelectedExisting(null);
+    const element = pagesRef.current.find((page) => page.id === pageId)?.elements.find((item) => item.id === id);
+    if (element?.type === "text") { setTextSize(element.fontSize); setTextColor(element.color); setFontFamily(element.fontFamily || "Arial"); setBold(Boolean(element.bold)); setItalic(Boolean(element.italic)); }
+  };
+  const handleSelectExisting = (block: ExistingTextBlock) => {
+    if (block.pageId) setActivePageId(block.pageId);
+    setSelectedExisting(block); setSelectedElementId(block.id); setTextSize(block.fontSize); setTextColor(block.color); setFontFamily(block.fontFamily || "Arial"); setBold(Boolean(block.bold)); setItalic(Boolean(block.italic));
+  };
+  const handleCommitText = (id: string, value: string, pageId: string) => {
+    const tracked = pagesRef.current.find((page) => page.id === pageId)?.elements.find((element) => element.id === id && element.type === "text");
+    if (tracked?.type === "text" && tracked.text !== value) updateTextElement(id, { text: value }, true, pageId);
+    else if (!tracked && selectedExisting?.id === id && selectedExisting.text !== value) updateTextElement(id, { text: value }, true, pageId);
+    setEditingTextId("");
+  };
+  const renderPagePreview = (workspacePage: WorkspacePage) => {
+    const source = sourceById.get(workspacePage.sourceId);
+    return source ? <PagePreview source={source} page={workspacePage} placementMode={placementMode} onPlace={placeElement} focusMode={focusMode} selectedElementId={selectedElementId} editingTextId={editingTextId} onSelectElement={handleSelectElement} onSelectExisting={handleSelectExisting} onEditText={setEditingTextId} onCommitText={handleCommitText} onUpdateElement={(id, patch, pageId) => updateTextElement(id, patch, true, pageId)} zoom={zoom} /> : null;
+  };
+  const focusEditorToolbar = <div className="focus-toolbar"><button className={`button ${placementMode === "text" ? "button-primary" : "button-outline"}`} disabled={!textValue.trim()} onClick={() => setPlacementMode(placementMode === "text" ? null : "text")}>＋ {t("添加文字框")}</button><input className="new-text-content" aria-label={t("文字内容")} value={textValue} onChange={(event) => setTextValue(event.target.value)} placeholder={t("输入要放到 PDF 上的文字")} /><select aria-label={t("字体")} value={fontFamily} onChange={(event) => { setFontFamily(event.target.value); if (selectedElementId) updateTextElement(selectedElementId, { fontFamily: event.target.value }); }}><option>Arial</option><option>Georgia</option><option>Times New Roman</option><option>Courier New</option></select><label>{t("字号")}<input type="number" min="6" max="96" value={textSize} onChange={(event) => { const value = Math.max(6, Math.min(96, Number(event.target.value) || 14)); setTextSize(value); if (selectedElementId) updateTextElement(selectedElementId, { fontSize: value }); }} /></label><label>{t("颜色")}<input type="color" value={textColor} onChange={(event) => { setTextColor(event.target.value); if (selectedElementId) updateTextElement(selectedElementId, { color: event.target.value }); }} /></label><button className={`button button-small ${bold ? "button-primary" : "button-outline"}`} onClick={() => { const value = !bold; setBold(value); if (selectedElementId) updateTextElement(selectedElementId, { bold: value }); }}><b>B</b></button><button className={`button button-small ${italic ? "button-primary" : "button-outline"}`} onClick={() => { const value = !italic; setItalic(value); if (selectedElementId) updateTextElement(selectedElementId, { italic: value }); }}><i>I</i></button><button className="button button-outline" disabled={!selectedElementId} onClick={removeSelectedElement}>{t("删除选中内容")}</button><button className={`button button-outline ${placementMode === "signature" ? "button-primary" : ""}`} onClick={() => setPlacementMode(placementMode === "signature" ? null : "signature")}>{t("签名")}</button><small className="existing-text-help">{t("单击 PDF 文字或表单字段即可编辑")}</small><button className="button button-primary" onClick={() => { setFocusMode(false); setShowPages(false); setPlacementMode(null); setTool("organize"); }}>{t("完成")}</button></div>;
+
   const tools: Tool[] = ["merge", "replace", "rotate", "organize", "editText", "pdfToWord", "batch"];
   return <LanguageContext.Provider value={language}><div className="app-shell unified-shell" onDragOver={(event) => event.preventDefault()} onDrop={onRootDrop}>
     <input ref={fileInput} type="file" accept="application/pdf,.pdf,.doc,.docx,.odt,.rtf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" multiple onChange={onInputChange} hidden />
@@ -526,7 +562,7 @@ export default function App() {
       <div className="brand"><div className="brand-mark">P</div><div><strong>PDF Workbench</strong><small>{t("本地页面管理")}</small></div></div>
       <div className="nav-caption">{t("工作区工具")}</div>
       <nav>{tools.map((id) => <button key={id} className={`nav-item ${tool === id ? "nav-item-active" : ""}`} aria-current={tool === id ? "page" : undefined} onClick={() => { setTool(id); if (id === "editText") { setFocusMode(true); setPlacementMode(null); } else if (focusMode) { setFocusMode(false); setPlacementMode(null); } setSidebarOpen(false); }}><span className="nav-icon">{toolInfo[id].icon}</span>{t(toolInfo[id].title)}</button>)}</nav>
-      <section className="side-tool-panel"><strong>{t(toolInfo[tool].title)}</strong><p>{t(toolInfo[tool].subtitle)}</p>
+      <section className={`side-tool-panel ${focusMode ? "side-tool-panel-hidden" : ""}`}><strong>{t(toolInfo[tool].title)}</strong><p>{t(toolInfo[tool].subtitle)}</p>
         {tool === "merge" && <><label className="side-label">{t("新页面插入位置")}<select value={insertPosition} onChange={(event) => setInsertPosition(event.target.value)}><option value="end">{t("文档末尾")}</option><option value="start">{t("文档开头")}</option><option value="selection">{t("选中页面之后")}</option></select></label><button className="button button-primary side-action" onClick={pickAddFiles}>＋ {t("添加 PDF、Word 或图片")}</button><p className="side-hint">{t("Word 文档会转换为 PDF 页面；图片会按每张图片生成一页。")}</p><p className="side-hint">{t("Word 转换需要本机安装 LibreOffice；PDF 和图片可直接使用。")}</p></>}
         {tool === "rotate" && <div className="side-button-grid"><button className="button button-outline" disabled={!selected.length} onClick={() => rotatePages(selected, -90)}>↶ {t("左转 90°")}</button><button className="button button-outline" disabled={!selected.length} onClick={() => rotatePages(selected, 90)}>{t("右转 90°")} ↷</button><button className="button button-soft" disabled={!selected.length} onClick={() => rotatePages(selected, 180)}>{t("选中页旋转 180°")}</button><button className="button button-soft" disabled={!pages.length} onClick={() => rotatePages(pages.map((page) => page.id), 180)}>{t("全部旋转 180°")}</button></div>}
         {tool === "replace" && <><button className="button button-outline side-action" onClick={() => replacementInput.current?.click()}>＋ {t("添加替换来源 PDF")}</button><label className="side-label">{t("替换来源 PDF")}<select value={replacementSource} onChange={(event) => setReplacementSource(event.target.value)}>{sources.map((source) => <option key={source.id} value={source.id}>{source.file.name}</option>)}</select></label><label className="side-label">{t("来源页码")}<input value={replacementPages} onChange={(event) => setReplacementPages(event.target.value)} placeholder="all / 1,3-5" /></label><button className="button button-primary side-action" disabled={!selected.length || !sources.length} onClick={replaceSelected}>{t("替换选中页面")}</button><p className="side-hint">{t("来源页按顺序插入到最早选中位置；原选中页会移除。")}</p></>}
@@ -540,7 +576,7 @@ export default function App() {
     <main className="main-shell unified-main">
       <header className="topbar unified-topbar"><div className="topbar-title"><button className="menu-toggle" aria-label={t("打开导航菜单")} aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(true)}>☰</button><div className="document-title"><strong>{sources[0]?.file.name || t("未命名工作区")}</strong><span>{translateFormat(language, "{count} 页", { count: pages.length })}{dirty ? ` · ${t("未保存更改")}` : ""}</span></div><button className="button button-outline button-small new-clear-button" aria-label={t("新建 / 清空")} title={t("清空工作区") } disabled={busy} onClick={requestClearWorkspace}>{t("新建 / 清空")}</button></div><div className="topbar-actions"><button className="button button-outline button-small" disabled={!past.length || busy} onClick={() => void applyHistory("undo")}>↶ {t("撤销")}</button><button className="button button-outline button-small" disabled={!future.length || busy} onClick={() => void applyHistory("redo")}>↷ {t("重做")}</button><button className="button button-outline button-small" disabled={!pages.length || busy || !sources.some((source) => source.handle && pages.some((page) => page.sourceId === source.id))} title={t("使用打开时保留的文件句柄安全覆盖原始 PDF")} onClick={() => void replaceOriginal()}>{t("替换原文件")}</button><button className="button button-primary button-small" disabled={!pages.length || busy} onClick={() => void saveAs()}>{t("另存为")}</button><button className="language-toggle" onClick={() => setLanguage(language === "en" ? "zh" : "en")}>{language === "en" ? "中文" : "EN"}</button></div></header>
       <div className="work-area unified-work-area">
-      <div className="workspace-toolbar"><div><span className="eyebrow">{t("文档工作区")}</span><h1>{currentTool.title}</h1><p>{currentTool.subtitle}</p></div><div className="workspace-actions"><button className="button button-outline" onClick={openOriginal}>{t("打开原文件")}</button><button className="button button-primary" onClick={pickAddFiles}>＋ {t("添加文件")}</button></div></div>
+      {!focusMode && <div className="workspace-toolbar"><div><span className="eyebrow">{t("文档工作区")}</span><h1>{currentTool.title}</h1><p>{currentTool.subtitle}</p></div><div className="workspace-actions"><button className="button button-outline" onClick={openOriginal}>{t("打开原文件")}</button><button className="button button-primary" onClick={pickAddFiles}>＋ {t("添加文件")}</button></div></div>}
         {tool === "pdfToWord" ? <section className="panel word-export-panel">
           <div className="panel-heading"><div><h2>{t("PDF 转可编辑 Word（DOCX）")}</h2><p>{t("从当前工作区的页面顺序直接提取文字，无需重新上传 PDF。")}</p></div><span className="count-pill">{translateFormat(language, "{count} 个页面", { count: pages.length })}</span></div>
           {!pages.length && <div className="word-empty-state"><p>{t("请先在工作区打开或添加 PDF。")}</p><button className="button button-primary" onClick={openOriginal}>{t("打开原文件")}</button><button className="button button-outline" onClick={pickAddFiles}>＋ {t("添加文件")}</button></div>}
@@ -554,17 +590,21 @@ export default function App() {
           {!focusMode && <div className="panel-heading"><div><h2>{t("工作区页面")}</h2><p>{t("勾选或 Shift 点击选择页面；拖动卡片调整顺序。所有更改会保留在当前工作区。")}</p></div><div className="selection-actions"><span className="count-pill">{translateFormat(language, "已选 {count} 页 / 共 {total} 页", { count: selected.length, total: pages.length })}</span><button className="button-link" onClick={() => setSelected(pages.map((page) => page.id))}>{t("全选")}</button><button className="button-link" onClick={() => setSelected([])}>{t("清除选择")}</button></div></div>}
           <div className={`workspace-stage ${focusMode ? "stage-focus" : ""} ${focusMode && showPages ? "focus-pages-open" : ""}`}>
             {(!focusMode || showPages) && <aside className="workspace-page-rail"><div className="page-rail-toolbar"><strong>{translateFormat(language, "{count} 页", { count: pages.length })}</strong><button className="button button-small button-outline" onClick={pickAddFiles}>＋ {t("添加")}</button><button className="button-link" onClick={() => setSelected(pages.map((page) => page.id))}>{t("全选")}</button><button className="button-link" onClick={() => setSelected([])}>{t("清除选择")}</button></div><div className="workspace-page-grid">{pages.map((page, index) => { const source = sourceById.get(page.sourceId); return source ? <PageTile key={page.id} source={source} page={page} index={index} totalPages={pages.length} selected={selected.includes(page.id)} onSelect={(event) => selectPage(page, index, event)} onMovePage={(targetIndex) => movePageToIndex(page.id, targetIndex)} onRotate={(amount) => rotatePages([page.id], amount)} onDelete={() => deletePages([page.id])} onDragStart={(event) => event.dataTransfer.setData("text/plain", page.id)} onDrop={(event) => { const from = event.dataTransfer.getData("text/plain"); if (from) reorderPage(from, page.id); }} /> : null; })}</div></aside>}
-            <div className="workspace-preview-column" ref={previewColumn}>
-              {activePage && activeSource ? <><div className="preview-editor-heading"><div><strong>{translateFormat(language, "第 {page} 页预览", { page: pages.findIndex((page) => page.id === activePage.id) + 1 })}</strong><span>{translateFormat(language, "{count} 个元素", { count: activePage.elements.length })}</span></div><div className="preview-pager">{focusMode && <button className="button button-small button-outline" onClick={() => setShowPages((value) => !value)}>{showPages ? t("隐藏页面") : t("页面")}</button>}<button className="button button-small button-outline" disabled={pages.indexOf(activePage) <= 0} onClick={() => { setActivePageId(pages[Math.max(0, pages.indexOf(activePage) - 1)].id); setSelectedElementId(""); setSelectedExisting(null); setEditingTextId(""); }}>‹</button><button className="button button-small button-outline" disabled={pages.indexOf(activePage) >= pages.length - 1} onClick={() => { setActivePageId(pages[Math.min(pages.length - 1, pages.indexOf(activePage) + 1)].id); setSelectedElementId(""); setSelectedExisting(null); setEditingTextId(""); }}>›</button><label className="zoom-control">{zoom}%<input aria-label={t("缩放")} type="range" min="60" max="160" step="10" value={zoom} onChange={(event) => setZoom(Number(event.target.value))} /></label></div></div>
-                {focusMode && <div className="focus-toolbar"><button className={`button ${placementMode === "text" ? "button-primary" : "button-outline"}`} disabled={!textValue.trim()} onClick={() => setPlacementMode(placementMode === "text" ? null : "text")}>＋ {t("添加文字框")}</button><input className="new-text-content" aria-label={t("文字内容")} value={textValue} onChange={(event) => setTextValue(event.target.value)} placeholder={t("输入要放到 PDF 上的文字")} /><select aria-label={t("字体")} value={fontFamily} onChange={(event) => { setFontFamily(event.target.value); if (selectedElementId) updateTextElement(selectedElementId, { fontFamily: event.target.value }); }}><option>Arial</option><option>Georgia</option><option>Times New Roman</option><option>Courier New</option></select><label>{t("字号")}<input type="number" min="6" max="96" value={textSize} onChange={(event) => { const value = Math.max(6, Math.min(96, Number(event.target.value) || 14)); setTextSize(value); if (selectedElementId) updateTextElement(selectedElementId, { fontSize: value }); }} /></label><label>{t("颜色")}<input type="color" value={textColor} onChange={(event) => { setTextColor(event.target.value); if (selectedElementId) updateTextElement(selectedElementId, { color: event.target.value }); }} /></label><button className={`button button-small ${bold ? "button-primary" : "button-outline"}`} onClick={() => { const value = !bold; setBold(value); if (selectedElementId) updateTextElement(selectedElementId, { bold: value }); }}><b>B</b></button><button className={`button button-small ${italic ? "button-primary" : "button-outline"}`} onClick={() => { const value = !italic; setItalic(value); if (selectedElementId) updateTextElement(selectedElementId, { italic: value }); }}><i>I</i></button><button className="button button-outline" disabled={!selectedElementId} onClick={removeSelectedElement}>{t("删除选中内容")}</button><button className={`button button-outline ${placementMode === "signature" ? "button-primary" : ""}`} onClick={() => setPlacementMode(placementMode === "signature" ? null : "signature")}>{t("签名")}</button><small className="existing-text-help">{t("单击 PDF 文字或表单字段即可编辑")}</small><button className="button button-primary" onClick={() => { setFocusMode(false); setShowPages(false); setPlacementMode(null); setTool("organize"); }}>{t("完成")}</button></div>}{focusMode && placementMode === "signature" && <div className="signature-focus"><label>{t("笔迹颜色")}<input type="color" value={signatureColor} onChange={(event) => setSignatureColor(event.target.value)} /></label><SignaturePad color={signatureColor} onChange={setSignatureData} /><span>{signatureData ? t("点击页面放置签名") : t("先在签名板上绘制签名")}</span></div>}
-                <PagePreview source={activeSource} page={activePage} placementMode={placementMode} onPlace={placeElement} focusMode={focusMode} selectedElementId={selectedElementId} editingTextId={editingTextId} onSelectElement={(id) => { setSelectedElementId(id); setSelectedExisting(null); const element = activePage.elements.find((item) => item.id === id); if (element?.type === "text") { setTextSize(element.fontSize); setTextColor(element.color); setFontFamily(element.fontFamily || "Arial"); setBold(Boolean(element.bold)); setItalic(Boolean(element.italic)); } }} onSelectExisting={(block) => { setSelectedExisting(block); setSelectedElementId(block.id); setTextSize(block.fontSize); setTextColor(block.color); setFontFamily(block.fontFamily || "Arial"); setBold(Boolean(block.bold)); setItalic(Boolean(block.italic)); }} onEditText={setEditingTextId} onCommitText={(id, value) => { const tracked = activePage.elements.find((element) => element.id === id && element.type === "text"); if (tracked?.type === "text" && tracked.text !== value) updateTextElement(id, { text: value }); else if (!tracked && selectedExisting?.id === id && selectedExisting.text !== value) updateTextElement(id, { text: value }); setEditingTextId(""); }} onUpdateElement={(id, patch) => updateTextElement(id, patch)} zoom={zoom} />
-                {!focusMode && <div className="page-editor-toolbar"><div className="editor-tool-tabs"><button className={tool === "rotate" ? "active" : ""} onClick={() => setTool("rotate")}>⟳ {t("旋转")}</button><button className="active" onClick={() => { setTool("editText"); setFocusMode(true); }}>{t("编辑文字")}</button><button className={placementMode === "signature" ? "active" : ""} onClick={() => setPlacementMode(placementMode === "signature" ? null : "signature")}>{t("签名")}</button></div>{placementMode === "signature" && <div className="editor-tool-controls"><label>{t("笔迹颜色")}<input type="color" value={signatureColor} onChange={(event) => setSignatureColor(event.target.value)} /></label><SignaturePad color={signatureColor} onChange={setSignatureData} /><button className="button button-primary full-button" disabled={!signatureData} onClick={() => setPlacementMode("signature")}>{t("点击页面放置签名")}</button></div>}</div>}
+            <div className={`workspace-preview-column ${focusMode ? "continuous-preview-column" : ""}`} ref={previewColumn}>
+              {focusMode ? <>
+                {focusEditorToolbar}
+                {placementMode === "signature" && <div className="signature-focus"><label>{t("笔迹颜色")}<input type="color" value={signatureColor} onChange={(event) => setSignatureColor(event.target.value)} /></label><SignaturePad color={signatureColor} onChange={setSignatureData} /><span>{signatureData ? t("点击页面放置签名") : t("先在签名板上绘制签名")}</span></div>}
+                <div className="continuous-page-flow">{pages.map((workspacePage, index) => <article className="continuous-page-card" key={workspacePage.id}><div className="continuous-page-label">{translateFormat(language, "第 {page} 页", { page: index + 1 })}</div>{renderPagePreview(workspacePage)}</article>)}</div>
+              </> : activePage && activeSource ? <>
+                <div className="preview-editor-heading"><div><strong>{translateFormat(language, "第 {page} 页预览", { page: pages.findIndex((page) => page.id === activePage.id) + 1 })}</strong><span>{translateFormat(language, "{count} 个元素", { count: activePage.elements.length })}</span></div><div className="preview-pager"><button className="button button-small button-outline" disabled={pages.indexOf(activePage) <= 0} onClick={() => { setActivePageId(pages[Math.max(0, pages.indexOf(activePage) - 1)].id); setSelectedElementId(""); setSelectedExisting(null); setEditingTextId(""); }}>‹</button><button className="button button-small button-outline" disabled={pages.indexOf(activePage) >= pages.length - 1} onClick={() => { setActivePageId(pages[Math.min(pages.length - 1, pages.indexOf(activePage) + 1)].id); setSelectedElementId(""); setSelectedExisting(null); setEditingTextId(""); }}>›</button><label className="zoom-control">{zoom}%<input aria-label={t("缩放")} type="range" min="60" max="160" step="10" value={zoom} onChange={(event) => setZoom(Number(event.target.value))} /></label></div></div>
+                {renderPagePreview(activePage)}
+                <div className="page-editor-toolbar"><div className="editor-tool-tabs"><button className={tool === "rotate" ? "active" : ""} onClick={() => setTool("rotate")}>⟳ {t("旋转")}</button><button className="active" onClick={() => { setTool("editText"); setFocusMode(true); }}>{t("编辑文字")}</button><button className={placementMode === "signature" ? "active" : ""} onClick={() => setPlacementMode(placementMode === "signature" ? null : "signature")}>{t("签名")}</button></div>{placementMode === "signature" && <div className="editor-tool-controls"><label>{t("笔迹颜色")}<input type="color" value={signatureColor} onChange={(event) => setSignatureColor(event.target.value)} /></label><SignaturePad color={signatureColor} onChange={setSignatureData} /><button className="button button-primary full-button" disabled={!signatureData} onClick={() => setPlacementMode("signature")}>{t("点击页面放置签名")}</button></div>}</div>
               </> : <div className="preview-editor-empty">{t("选择一个页面查看放大预览。")}</div>}
             </div>
           </div>
         </section>}
-        {(busy || status || error) && <div className={`status-card ${error ? "status-error" : ""}`} role="status">{busy && <span className="spinner" />}<div><strong>{error ? t("处理未完成") : status}</strong>{error && <p>{error}</p>}</div></div>}
-        <footer className="app-footer"><span>PDF Workbench · {t("本地页面处理")}</span><span>{t("文件不会离开这台电脑")}</span></footer>
+        {(!focusMode && (busy || status || error) || (focusMode && Boolean(error))) && <div className={`status-card ${error ? "status-error" : ""}`} role="status">{busy && <span className="spinner" />}<div><strong>{error ? t("处理未完成") : status}</strong>{error && <p>{error}</p>}</div></div>}
+        {!focusMode && <footer className="app-footer"><span>PDF Workbench · {t("本地页面处理")}</span><span>{t("文件不会离开这台电脑")}</span></footer>}
       </div>
     </main>
   </div></LanguageContext.Provider>;
