@@ -100,8 +100,10 @@ function drawElements(ctx: CanvasRenderingContext2D, width: number, height: numb
     if (element.type === "text") {
       const x = element.x * width; const y = element.y * height; const maxWidth = (element.width || .36) * width; const boxHeight = (element.height || .2) * height;
       if (element.originalText !== undefined && !element.widgetName) { ctx.save(); ctx.fillStyle = "#ffffff"; ctx.fillRect(x, y, maxWidth, boxHeight); ctx.restore(); }
-      ctx.fillStyle = element.color; ctx.font = `${element.italic ? "italic " : ""}${element.bold ? "bold " : ""}${element.fontSize * scale}px "${element.fontFamily || "Arial"}", sans-serif`; ctx.textBaseline = "top";
+      ctx.fillStyle = element.color; ctx.font = `${element.italic ? "italic " : ""}${element.bold ? "bold " : ""}${element.fontSize * scale}px "${element.fontFamily || "Arial"}", sans-serif`;
       const gridAligned = Boolean(element.multiline && element.gridLineHeight); const lineHeight = (gridAligned ? element.gridLineHeight! : element.fontSize * 1.2) * scale; const inset = gridAligned ? 0 : Math.max(2, element.fontSize * scale * 0.16); const availableWidth = Math.max(1, maxWidth - inset * 2);
+      const fontSize = element.fontSize * scale; const metrics = ctx.measureText("Mg"); const baselineOffset = Math.max(0, (lineHeight - fontSize) / 2) + (metrics.actualBoundingBoxAscent || fontSize * .8);
+      ctx.textBaseline = gridAligned ? "alphabetic" : "top";
       ctx.save(); ctx.beginPath(); ctx.rect(x, y, maxWidth, boxHeight); ctx.clip();
       const lines: string[] = [];
       for (const paragraph of element.text.replace(/\r\n?/g, "\n").split("\n")) {
@@ -116,7 +118,7 @@ function drawElements(ctx: CanvasRenderingContext2D, width: number, height: numb
       const visibleLines = lines.slice(0, Math.max(1, Math.floor((boxHeight - inset * 2) / lineHeight)));
       const textHeight = visibleLines.length * lineHeight;
       const firstY = element.centerVertically && !gridAligned ? y + Math.max(inset, (boxHeight - textHeight) / 2) : y + inset;
-      visibleLines.forEach((line, row) => ctx.fillText(line, x + inset, firstY + row * lineHeight, availableWidth));
+      visibleLines.forEach((line, row) => ctx.fillText(line, x + inset, firstY + row * lineHeight + (gridAligned ? baselineOffset : 0), availableWidth));
       ctx.restore();
     } else {
       const image = new Image();
@@ -131,6 +133,8 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
   const baseCanvas = useRef<HTMLCanvasElement>(null); const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const [loading, setLoading] = useState(true);
   const [nearViewport, setNearViewport] = useState(false);
+  const [pageRenderScale, setPageRenderScale] = useState(1);
+  const [cssPageScale, setCssPageScale] = useState(1);
   const stageRef = useRef<HTMLDivElement>(null);
   const [elementDraft, setElementDraft] = useState<{ id: string; x: number; y: number; width?: number; height?: number } | null>(null);
   const [detectedText, setDetectedText] = useState<ExistingTextBlock[]>([]);
@@ -146,6 +150,7 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
       if (!nearViewport) return;
       const base = baseCanvas.current; const overlay = overlayCanvas.current; if (!base || !overlay) return;
       const { scale } = await drawPdfPage(source.pdf, page.sourcePageIndex + 1, base, page.rotation, 760);
+      if (active) setPageRenderScale(scale);
       overlay.width = base.width; overlay.height = base.height;
       const ctx = overlay.getContext("2d"); if (ctx) await drawElements(ctx, overlay.width, overlay.height, scale, focusMode ? page.elements.filter((element) => element.type === "signature" || (element.type === "text" && element.originalText !== undefined)) : page.elements);
       if (active) setLoading(false);
@@ -153,6 +158,18 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
     void render().catch(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [source.pdf, page.sourcePageIndex, page.rotation, page.elements, focusMode, nearViewport]);
+  useEffect(() => {
+    const canvas = baseCanvas.current;
+    if (!canvas) return;
+    const measure = () => {
+      const pointWidth = canvas.width / pageRenderScale;
+      const nextScale = pointWidth > 0 ? canvas.getBoundingClientRect().width / pointWidth : 1;
+      if (Number.isFinite(nextScale) && nextScale > 0) setCssPageScale(nextScale);
+    };
+    measure();
+    const observer = new ResizeObserver(measure); observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [pageRenderScale, zoom, nearViewport]);
   useEffect(() => {
     let active = true;
     if (!focusMode || !nearViewport) { setDetectedText([]); return () => { active = false; }; }
@@ -195,7 +212,7 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
     };
     void detect().catch(() => { if (active) setDetectedText([]); });
     return () => { active = false; };
-  }, [source.id, source.pdf, page.id, page.sourcePageIndex, page.rotation, focusMode, nearViewport]);
+  }, [source.id, source.pdf, page.id, page.sourcePageIndex, page.rotation, focusMode, nearViewport, pageRenderScale]);
   const place = (event: MouseEvent<HTMLDivElement>) => {
     if (!placementMode) return; const rect = baseCanvas.current?.getBoundingClientRect() || event.currentTarget.getBoundingClientRect();
     onPlace({ x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)), y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)) }, page.id);
@@ -212,11 +229,11 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
   };
   return <div ref={stageRef} className={`page-preview-stage ${placementMode ? "placement-active" : ""}`} onClick={place} style={{ "--page-zoom": zoom / 100 } as React.CSSProperties}>
     <canvas ref={baseCanvas} className="page-preview-base" /><canvas ref={overlayCanvas} className="page-preview-overlay" />
-    {focusMode && bounds && page.elements.filter((element): element is ExistingTextBlock => element.type === "text").map((element) => { const draft = elementDraft?.id === element.id ? elementDraft : element; const isOriginal = element.originalText !== undefined; const gridRowHeight = `calc(var(--page-zoom) * ${(element.gridLineHeight || element.fontSize * 1.4) * 1.33}px)`; return <div key={element.id} className={`text-box-overlay ${isOriginal ? "pdf-original-text" : ""} ${selectedElementId === element.id ? "text-box-selected" : ""}`} style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${(draft.width || element.width || .36) * 100}%`, height: `${(draft.height || element.height || .2) * 100}%`, fontFamily: element.fontFamily || "Arial", fontSize: `calc(var(--page-zoom) * ${element.fontSize * 1.33}px)`, color: isOriginal && editingTextId !== element.id ? "transparent" : element.color, fontWeight: element.bold ? 700 : 400, fontStyle: element.italic ? "italic" : "normal", "--grid-row-height": gridRowHeight } as React.CSSProperties} onPointerDown={(event) => { if (!isOriginal) beginMove(event, element); else event.stopPropagation(); }} onClick={(event) => { event.stopPropagation(); onSelectElement(element.id, page.id); if (isOriginal) onEditText(element.id); }} onDoubleClick={(event) => { event.stopPropagation(); onEditText(element.id); }}>
+    {focusMode && bounds && page.elements.filter((element): element is ExistingTextBlock => element.type === "text").map((element) => { const draft = elementDraft?.id === element.id ? elementDraft : element; const isOriginal = element.originalText !== undefined; const gridRowHeight = `${(element.gridLineHeight || element.fontSize * 1.4) * cssPageScale}px`; return <div key={element.id} className={`text-box-overlay ${isOriginal ? "pdf-original-text" : ""} ${selectedElementId === element.id ? "text-box-selected" : ""}`} style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${(draft.width || element.width || .36) * 100}%`, height: `${(draft.height || element.height || .2) * 100}%`, padding: element.widgetName ? 0 : undefined, fontFamily: element.fontFamily || "Arial", fontSize: `${element.fontSize * cssPageScale}px`, color: isOriginal && editingTextId !== element.id ? "transparent" : element.color, fontWeight: element.bold ? 700 : 400, fontStyle: element.italic ? "italic" : "normal", "--grid-row-height": gridRowHeight } as React.CSSProperties} onPointerDown={(event) => { if (!isOriginal) beginMove(event, element); else event.stopPropagation(); }} onClick={(event) => { event.stopPropagation(); onSelectElement(element.id, page.id); if (isOriginal) onEditText(element.id); }} onDoubleClick={(event) => { event.stopPropagation(); onEditText(element.id); }}>
       {editingTextId === element.id ? <textarea className={element.multiline ? "multiline-grid-editor" : ""} autoFocus rows={element.multiline ? 4 : 1} aria-multiline={Boolean(element.multiline)} defaultValue={element.text} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(element.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") event.currentTarget.blur(); }} /> : <span>{element.text}</span>}
       {!isOriginal && selectedElementId === element.id && <button className="text-box-resize" title={translate(language, "调整文字框大小")} onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return; const startW = element.width || .36; const startH = element.height || .2; const sx = event.clientX; const sy = event.clientY; let size = { width: startW, height: startH }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); const move = (e: globalThis.PointerEvent) => { size = { width: Math.max(.08, Math.min(1 - element.x, startW + (e.clientX - sx) / rect.width)), height: Math.max(.05, Math.min(1 - element.y, startH + (e.clientY - sy) / rect.height)) }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); }; const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, size, page.id); setElementDraft(null); }; window.addEventListener("pointermove", move); window.addEventListener("pointerup", end, { once: true }); }}>◢</button>}
     </div>; })}
-     {focusMode && bounds && detectedText.filter((block) => !page.elements.some((element) => element.id === block.id)).map((block) => { const gridRowHeight = `calc(var(--page-zoom) * ${(block.gridLineHeight || block.fontSize * 1.4) * 1.33}px)`; return <div key={block.id} className={`pdf-text-hitbox ${selectedElementId === block.id ? "pdf-text-hitbox-selected" : ""}`} style={{ left: `${block.x * 100}%`, top: `${block.y * 100}%`, width: `${block.width! * 100}%`, height: `${block.height! * 100}%`, fontFamily: block.fontFamily || "Arial", fontSize: `calc(var(--page-zoom) * ${block.fontSize * 1.33}px)`, color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal", "--grid-row-height": gridRowHeight } as React.CSSProperties} onClick={(event) => { event.stopPropagation(); onSelectExisting(block); onEditText(block.id); }}>
+     {focusMode && bounds && detectedText.filter((block) => !page.elements.some((element) => element.id === block.id)).map((block) => { const gridRowHeight = `${(block.gridLineHeight || block.fontSize * 1.4) * cssPageScale}px`; return <div key={block.id} className={`pdf-text-hitbox ${selectedElementId === block.id ? "pdf-text-hitbox-selected" : ""}`} style={{ left: `${block.x * 100}%`, top: `${block.y * 100}%`, width: `${block.width! * 100}%`, height: `${block.height! * 100}%`, fontFamily: block.fontFamily || "Arial", fontSize: `${block.fontSize * cssPageScale}px`, color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal", "--grid-row-height": gridRowHeight } as React.CSSProperties} onClick={(event) => { event.stopPropagation(); onSelectExisting(block); onEditText(block.id); }}>
        {editingTextId === block.id && <textarea className={block.multiline ? "multiline-grid-editor" : ""} autoFocus rows={block.multiline ? 4 : 1} aria-multiline={Boolean(block.multiline)} defaultValue={block.text} style={{ fontFamily: block.fontFamily || "Arial", fontSize: "inherit", color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal" }} onClick={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(block.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.value = block.text; event.currentTarget.blur(); } }} />}
      </div>; })}
     {loading && <span className="preview-loading">···</span>}
