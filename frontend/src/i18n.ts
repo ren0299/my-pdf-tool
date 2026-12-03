@@ -335,6 +335,7 @@ const english: Record<string, string> = {
   "输入要放到 PDF 上的文字": "Type text to place on the PDF",
   "字号": "Font size",
   "颜色": "Color",
+  "勾号颜色": "Checkmark color",
   "笔迹颜色": "Ink color",
   "撤销笔画": "Undo stroke",
   "清除签名": "Clear signature",

@@ -206,7 +206,8 @@ def _apply_checkbox_edits(page, checkbox_edits: Iterable[object]) -> None:
             target_rect = tuple(float(value) for value in rect) if isinstance(rect, (list, tuple)) and len(rect) == 4 else None
         except (TypeError, ValueError):
             target_rect = None
-        parsed.append((str(edit.get("name", "")), target_rect, bool(edit.get("checked")), str(edit.get("onValueName", "")).lstrip("/")))
+        parsed.append((str(edit.get("name", "")), target_rect, bool(edit.get("checked")), str(edit.get("onValueName", "")).lstrip("/"), str(edit.get("color", ""))))
+    grouped_values: dict[int, tuple[object, NameObject | None]] = {}
     for reference in annotations:
         widget = reference.get_object()
         if str(widget.get("/Subtype", "")) != "/Widget":
@@ -224,10 +225,12 @@ def _apply_checkbox_edits(page, checkbox_edits: Iterable[object]) -> None:
         full_name = ".".join(reversed(parts))
         widget_rect = widget.get("/Rect")
         actual_rect = tuple(float(value) for value in widget_rect) if widget_rect and len(widget_rect) == 4 else None
-        matched = next((edit for name, rect, checked, on_value in parsed if (name and name in {full_name, parts[0] if parts else ""}) or (rect and actual_rect and all(abs(a - b) <= 1.0 for a, b in zip(actual_rect, rect)))), None)
+        matched = next((edit for edit in parsed if edit[1] and actual_rect and all(abs(a - b) <= 0.25 for a, b in zip(actual_rect, edit[1]))), None)
+        if matched is None:
+            matched = next((edit for edit in parsed if not edit[1] and edit[0] and edit[0] in {full_name, parts[0] if parts else ""}), None)
         if matched is None:
             continue
-        name, rect, checked, requested_on_value = matched
+        name, rect, checked, requested_on_value, color = matched
         appearance = widget.get("/AP")
         appearance = appearance.get_object() if appearance is not None and hasattr(appearance, "get_object") else appearance
         normal = appearance.get("/N") if appearance else None
@@ -236,14 +239,43 @@ def _apply_checkbox_edits(page, checkbox_edits: Iterable[object]) -> None:
         on_value = requested_on_value if requested_on_value in available_states else next((state for state in available_states if state != "Off"), requested_on_value or "Yes")
         state = NameObject(f"/{on_value}" if checked else "/Off")
         widget[NameObject("/AS")] = state
+        if checked and color.startswith("#") and len(color) == 7 and normal is not None and on_value in available_states:
+            try:
+                rgb = tuple(int(color[index:index + 2], 16) / 255 for index in (1, 3, 5))
+                widget_width = max(1.0, float(actual_rect[2]) - float(actual_rect[0])) if actual_rect else 10.0
+                widget_height = max(1.0, float(actual_rect[3]) - float(actual_rect[1])) if actual_rect else 10.0
+                line_width = min(widget_width, widget_height) * 0.13
+                mark = DecodedStreamObject()
+                mark.update({
+                    NameObject("/Type"): NameObject("/XObject"),
+                    NameObject("/Subtype"): NameObject("/Form"),
+                    NameObject("/FormType"): NumberObject(1),
+                    NameObject("/BBox"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(round(widget_width)), NumberObject(round(widget_height))]),
+                    NameObject("/Resources"): DictionaryObject(),
+                })
+                path = (
+                    f"q {rgb[0]:.4f} {rgb[1]:.4f} {rgb[2]:.4f} RG {line_width:.3f} w 1 J 1 j "
+                    f"{widget_width * .13:.3f} {widget_height * .48:.3f} m "
+                    f"{widget_width * .39:.3f} {widget_height * .22:.3f} l "
+                    f"{widget_width * .88:.3f} {widget_height * .84:.3f} l S Q"
+                )
+                mark.set_data(path.encode("ascii"))
+                normal[NameObject(f"/{on_value}")] = mark
+            except (TypeError, ValueError):
+                pass
         current = widget
         visited.clear()
         while current is not None and id(current) not in visited:
             visited.add(id(current))
             if current is widget or current.get("/T") is not None or current.get("/FT") is not None:
-                current[NameObject("/V")] = state
+                current_id = id(current)
+                prior = grouped_values.get(current_id)
+                if prior is None or checked:
+                    grouped_values[current_id] = (current, state if checked else None)
             parent = current.get("/Parent")
             current = parent.get_object() if parent is not None and hasattr(parent, "get_object") else parent
+    for field, selected_state in grouped_values.values():
+        field[NameObject("/V")] = selected_state or NameObject("/Off")
 
 
 def save_validated_pdf(
