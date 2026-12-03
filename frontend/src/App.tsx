@@ -232,7 +232,9 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
         if (annotation.fieldType === "Btn") {
           const flags = annotation.fieldFlags || 0;
           const isCheckbox = annotation.checkBox === true || (annotation.radioButton !== true && annotation.pushButton !== true && !(flags & (32768 | 65536)));
-          if (isCheckbox) checkboxes.push({ id: `pdf-checkbox-${page.id}-${name}`, type: "checkbox", pageId: page.id, x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, checked: Boolean(value && value !== "Off"), widgetName: name, widgetRect: annotation.rect as [number, number, number, number], onValueName: annotation.buttonValue });
+          const normalizedWidth = width / viewport.width; const normalizedHeight = height / viewport.height; const aspect = normalizedWidth / normalizedHeight;
+          const compactSquareWidget = normalizedWidth <= .12 && normalizedHeight <= .12 && aspect >= .5 && aspect <= 2;
+          if (isCheckbox && compactSquareWidget) checkboxes.push({ id: `pdf-checkbox-${page.id}-${name}`, type: "checkbox", pageId: page.id, x: left / viewport.width, y: top / viewport.height, width: normalizedWidth, height: normalizedHeight, checked: Boolean(value && value !== "Off"), widgetName: name, widgetRect: annotation.rect as [number, number, number, number], onValueName: annotation.buttonValue });
           return;
         }
         if (!["Tx", "Ch"].includes(annotation.fieldType || "")) return;
