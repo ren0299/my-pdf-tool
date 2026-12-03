@@ -193,6 +193,59 @@ def _remove_edited_widgets(page, widget_edits: Iterable[object]) -> None:
         del page[NameObject("/Annots")]
 
 
+def _apply_checkbox_edits(page, checkbox_edits: Iterable[object]) -> None:
+    """Update native AcroForm checkbox appearance and field values in place."""
+    edits = [edit for edit in checkbox_edits if isinstance(edit, dict)]
+    annotations = page.get("/Annots")
+    if not edits or not annotations:
+        return
+    parsed = []
+    for edit in edits:
+        rect = edit.get("rect")
+        try:
+            target_rect = tuple(float(value) for value in rect) if isinstance(rect, (list, tuple)) and len(rect) == 4 else None
+        except (TypeError, ValueError):
+            target_rect = None
+        parsed.append((str(edit.get("name", "")), target_rect, bool(edit.get("checked")), str(edit.get("onValueName", "")).lstrip("/")))
+    for reference in annotations:
+        widget = reference.get_object()
+        if str(widget.get("/Subtype", "")) != "/Widget":
+            continue
+        parts = []
+        current = widget
+        visited = set()
+        while current is not None and id(current) not in visited:
+            visited.add(id(current))
+            field_name = current.get("/T")
+            if field_name:
+                parts.append(str(field_name))
+            parent = current.get("/Parent")
+            current = parent.get_object() if parent is not None and hasattr(parent, "get_object") else parent
+        full_name = ".".join(reversed(parts))
+        widget_rect = widget.get("/Rect")
+        actual_rect = tuple(float(value) for value in widget_rect) if widget_rect and len(widget_rect) == 4 else None
+        matched = next((edit for name, rect, checked, on_value in parsed if (name and name in {full_name, parts[0] if parts else ""}) or (rect and actual_rect and all(abs(a - b) <= 1.0 for a, b in zip(actual_rect, rect)))), None)
+        if matched is None:
+            continue
+        name, rect, checked, requested_on_value = matched
+        appearance = widget.get("/AP")
+        appearance = appearance.get_object() if appearance is not None and hasattr(appearance, "get_object") else appearance
+        normal = appearance.get("/N") if appearance else None
+        normal = normal.get_object() if normal is not None and hasattr(normal, "get_object") else normal
+        available_states = [str(key).lstrip("/") for key in normal.keys()] if hasattr(normal, "keys") else []
+        on_value = requested_on_value if requested_on_value in available_states else next((state for state in available_states if state != "Off"), requested_on_value or "Yes")
+        state = NameObject(f"/{on_value}" if checked else "/Off")
+        widget[NameObject("/AS")] = state
+        current = widget
+        visited.clear()
+        while current is not None and id(current) not in visited:
+            visited.add(id(current))
+            if current is widget or current.get("/T") is not None or current.get("/FT") is not None:
+                current[NameObject("/V")] = state
+            parent = current.get("/Parent")
+            current = parent.get_object() if parent is not None and hasattr(parent, "get_object") else parent
+
+
 def save_validated_pdf(
     data: bytes,
     output_path: str | Path,
@@ -276,6 +329,7 @@ def assemble_workspace(payloads: Iterable[bytes], page_specs: list[dict]) -> tup
         if rotation not in (0, 90, 180, 270):
             raise ValueError("页面旋转角度只能是 0、90、180 或 270 度。")
         page = copy.copy(source.pages[page_index])
+        _apply_checkbox_edits(page, spec.get("checkboxEdits", []))
         _remove_edited_widgets(page, spec.get("widgetEdits", []))
         if rotation:
             page.rotate(rotation)

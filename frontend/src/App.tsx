@@ -11,8 +11,11 @@ type FilePickerWindow = Window & { showOpenFilePicker?: (options?: { types?: { d
 type SourcePdf = { id: string; file: File; pdf: PDFDocumentProxy; handle?: LocalFileHandle };
 type EditorElement =
   | { id: string; type: "text"; x: number; y: number; width?: number; height?: number; text: string; fontSize: number; color: string; fontFamily?: string; bold?: boolean; italic?: boolean; originalText?: string; widgetName?: string; widgetRect?: [number, number, number, number]; centerVertically?: boolean; multiline?: boolean; gridLineHeight?: number; pageId?: string }
-  | { id: string; type: "signature"; x: number; y: number; width: number; height: number; dataUrl: string };
+  | { id: string; type: "signature"; x: number; y: number; width: number; height: number; dataUrl: string }
+  | { id: string; type: "checkbox"; pageId?: string; x: number; y: number; width: number; height: number; checked: boolean; widgetName: string; widgetRect: [number, number, number, number]; onValueName?: string }
+  | { id: string; type: "mark"; x: number; y: number; width: number; height: number; symbol: "check" | "cross"; color: string };
 type ExistingTextBlock = Extract<EditorElement, { type: "text" }>;
+type DetectedCheckbox = Extract<EditorElement, { type: "checkbox" }>;
 type WorkspacePage = { id: string; sourceId: string; sourcePageIndex: number; rotation: number; elements: EditorElement[] };
 type SavedTemplate = { id: string; name: string; pages: { fileName: string; sourcePageIndex: number; rotation: number }[] };
 type HistoryEntry =
@@ -47,6 +50,13 @@ async function prepareSignatureImage(file: File, removeLightBackground: boolean)
     context.putImageData(image, 0, 0);
   }
   return { dataUrl: canvas.toDataURL("image/png"), width: canvas.width, height: canvas.height };
+}
+
+function drawMarkPath(ctx: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, symbol: "check" | "cross", color: string, scale: number) {
+  ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = Math.max(1.5 * scale, Math.min(width, height) * .11); ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.beginPath();
+  if (symbol === "check") { ctx.moveTo(x + width * .13, y + height * .53); ctx.lineTo(x + width * .4, y + height * .8); ctx.lineTo(x + width * .88, y + height * .16); }
+  else { ctx.moveTo(x + width * .2, y + height * .2); ctx.lineTo(x + width * .8, y + height * .8); ctx.moveTo(x + width * .8, y + height * .2); ctx.lineTo(x + width * .2, y + height * .8); }
+  ctx.stroke(); ctx.restore();
 }
 
 function PageTile({ source, page, index, totalPages, selected, onSelect, onRotate, onDelete, onMovePage, onDragStart, onDrop }: {
@@ -137,15 +147,17 @@ function drawElements(ctx: CanvasRenderingContext2D, width: number, height: numb
       const firstY = element.centerVertically && !gridAligned ? y + Math.max(inset, (boxHeight - textHeight) / 2) : y + inset;
       visibleLines.forEach((line, row) => ctx.fillText(line, x + inset, firstY + row * lineHeight + (gridAligned ? baselineOffset : 0), availableWidth));
       ctx.restore();
-    } else {
+    } else if (element.type === "signature") {
       const image = new Image();
       images.push(new Promise((resolve) => { image.onload = () => { const targetWidth = element.width * width; const targetHeight = element.height * height; ctx.drawImage(image, element.x * width, element.y * height, targetWidth, targetHeight); resolve(); }; image.onerror = () => resolve(); image.src = element.dataUrl; }));
+    } else if (element.type === "mark") {
+      drawMarkPath(ctx, element.x * width, element.y * height, element.width * width, element.height * height, element.symbol, element.color, scale);
     }
   }
   return Promise.all(images);
 }
 
-function PagePreview({ source, page, placementMode, onPlace, focusMode, selectedElementId, editingTextId, onSelectElement, onSelectExisting, onEditText, onCommitText, onUpdateElement, zoom }: { source: SourcePdf; page: WorkspacePage; placementMode: "text" | "signature" | null; onPlace: (point: { x: number; y: number }, pageId: string, pageAspect: number) => void; focusMode: boolean; selectedElementId: string; editingTextId: string; onSelectElement: (id: string, pageId: string) => void; onSelectExisting: (block: ExistingTextBlock) => void; onEditText: (id: string) => void; onCommitText: (id: string, text: string, pageId: string) => void; onUpdateElement: (id: string, values: Partial<EditorElement>, pageId: string) => void; zoom: number }) {
+function PagePreview({ source, page, placementMode, onPlace, focusMode, selectedElementId, editingTextId, onSelectElement, onSelectExisting, onEditText, onCommitText, onUpdateElement, onToggleCheckbox, zoom }: { source: SourcePdf; page: WorkspacePage; placementMode: "text" | "signature" | "check" | "cross" | null; onPlace: (point: { x: number; y: number }, pageId: string, pageAspect: number) => void; focusMode: boolean; selectedElementId: string; editingTextId: string; onSelectElement: (id: string, pageId: string) => void; onSelectExisting: (block: ExistingTextBlock) => void; onEditText: (id: string) => void; onCommitText: (id: string, text: string, pageId: string) => void; onUpdateElement: (id: string, values: Partial<EditorElement>, pageId: string) => void; onToggleCheckbox: (block: DetectedCheckbox, checked: boolean) => void; zoom: number }) {
   const language = useContext(LanguageContext);
   const baseCanvas = useRef<HTMLCanvasElement>(null); const overlayCanvas = useRef<HTMLCanvasElement>(null);
   const [loading, setLoading] = useState(true);
@@ -155,6 +167,7 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
   const stageRef = useRef<HTMLDivElement>(null);
   const [elementDraft, setElementDraft] = useState<{ id: string; x: number; y: number; width?: number; height?: number } | null>(null);
   const [detectedText, setDetectedText] = useState<ExistingTextBlock[]>([]);
+  const [detectedCheckboxes, setDetectedCheckboxes] = useState<DetectedCheckbox[]>([]);
   useEffect(() => {
     const node = stageRef.current;
     if (!node || !("IntersectionObserver" in window)) { setNearViewport(true); return; }
@@ -189,13 +202,14 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
   }, [pageRenderScale, zoom, nearViewport]);
   useEffect(() => {
     let active = true;
-    if (!focusMode || !nearViewport) { setDetectedText([]); return () => { active = false; }; }
+    if (!focusMode || !nearViewport) { setDetectedText([]); setDetectedCheckboxes([]); return () => { active = false; }; }
     const detect = async () => {
       const pdfPage = await source.pdf.getPage(page.sourcePageIndex + 1);
       const rotation = ((pdfPage.rotate + page.rotation) % 360 + 360) % 360;
       const viewport = pdfPage.getViewport({ scale: 1, rotation });
       const content = await pdfPage.getTextContent();
       const blocks: ExistingTextBlock[] = [];
+      const checkboxes: DetectedCheckbox[] = [];
       content.items.forEach((item, index) => {
         if (!("str" in item) || !item.str.trim()) return;
         const transform = Util.transform(viewport.transform, item.transform);
@@ -207,14 +221,21 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
         blocks.push({ id: `pdf-text-${page.id}-${index}`, pageId: page.id, type: "text", x: x / viewport.width, y: y / viewport.height, width: Math.max(.012, Math.min(1 - x / viewport.width, (item.width || height) / viewport.width)), height: Math.max(.008, Math.min(1 - y / viewport.height, height * 1.35 / viewport.height)), text: item.str, originalText: item.str, fontSize: Math.max(6, height), fontFamily: family, color: "#111111", bold: /bold|black|heavy|demi/i.test(fontName), italic: /italic|oblique/i.test(fontName), multiline: height > 40 || item.str.includes("\n") });
       });
       const annotations = await pdfPage.getAnnotations({ intent: "display" });
-      annotations.forEach((annotation: { subtype?: string; fieldType?: string; fieldName?: string; fieldValue?: unknown; fieldFlags?: number; rect?: number[]; defaultAppearanceData?: { fontSize?: number; fontName?: string; fontColor?: number[] } }, index: number) => {
-        if (annotation.subtype !== "Widget" || !annotation.rect || !["Tx", "Ch"].includes(annotation.fieldType || "")) return;
+      annotations.forEach((annotation: { subtype?: string; fieldType?: string; fieldName?: string; fieldValue?: unknown; fieldFlags?: number; checkBox?: boolean; radioButton?: boolean; pushButton?: boolean; buttonValue?: string; rect?: number[]; defaultAppearanceData?: { fontSize?: number; fontName?: string; fontColor?: number[] } }, index: number) => {
+        if (annotation.subtype !== "Widget" || !annotation.rect) return;
         const first = viewport.convertToViewportPoint(annotation.rect[0], annotation.rect[1]);
         const second = viewport.convertToViewportPoint(annotation.rect[2], annotation.rect[3]);
         const left = Math.max(0, Math.min(first[0], second[0])); const top = Math.max(0, Math.min(first[1], second[1]));
         const width = Math.max(8, Math.abs(second[0] - first[0])); const height = Math.max(8, Math.abs(second[1] - first[1]));
         const name = annotation.fieldName || `field-${index}`;
         const value = typeof annotation.fieldValue === "string" ? annotation.fieldValue : "";
+        if (annotation.fieldType === "Btn") {
+          const flags = annotation.fieldFlags || 0;
+          const isCheckbox = annotation.checkBox === true || (annotation.radioButton !== true && annotation.pushButton !== true && !(flags & (32768 | 65536)));
+          if (isCheckbox) checkboxes.push({ id: `pdf-checkbox-${page.id}-${name}`, type: "checkbox", pageId: page.id, x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, checked: Boolean(value && value !== "Off"), widgetName: name, widgetRect: annotation.rect as [number, number, number, number], onValueName: annotation.buttonValue });
+          return;
+        }
+        if (!["Tx", "Ch"].includes(annotation.fieldType || "")) return;
         const appearance = annotation.defaultAppearanceData;
         const colorValues = appearance?.fontColor;
         const widgetColor = colorValues?.length === 3 ? `#${colorValues.map((channel) => Math.round(Math.max(0, Math.min(255, channel <= 1 ? channel * 255 : channel))).toString(16).padStart(2, "0")).join("")}` : "#111111";
@@ -225,9 +246,9 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
         const gridLineHeight = multiline ? detectedGridStep || height / Math.max(2, Math.round(height / 18)) : undefined;
         blocks.push({ id: `pdf-widget-${page.id}-${name}`, pageId: page.id, type: "text", x: left / viewport.width, y: top / viewport.height, width: width / viewport.width, height: height / viewport.height, text: value, originalText: value, fontSize: appearance?.fontSize || Math.max(8, Math.min(18, height * .58)), fontFamily: widgetFont ? widgetFamily : (multiline ? "monospace" : widgetFamily), color: widgetColor, centerVertically: !multiline, multiline, gridLineHeight, widgetName: name, widgetRect: annotation.rect as [number, number, number, number] });
       });
-      if (active) setDetectedText(blocks);
+      if (active) { setDetectedText(blocks); setDetectedCheckboxes(checkboxes); }
     };
-    void detect().catch(() => { if (active) setDetectedText([]); });
+    void detect().catch(() => { if (active) { setDetectedText([]); setDetectedCheckboxes([]); } });
     return () => { active = false; };
   }, [source.id, source.pdf, page.id, page.sourcePageIndex, page.rotation, focusMode, nearViewport, pageRenderScale]);
   const place = (event: MouseEvent<HTMLDivElement>) => {
@@ -235,7 +256,7 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
     onPlace({ x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)), y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)) }, page.id, rect.width / rect.height);
   };
   const bounds = baseCanvas.current?.getBoundingClientRect();
-  const beginMove = (event: ReactPointerEvent<HTMLDivElement>, element: Extract<EditorElement, { type: "text" | "signature" }>) => {
+  const beginMove = (event: ReactPointerEvent<HTMLDivElement>, element: Extract<EditorElement, { type: "text" | "signature" | "mark" }>) => {
     if (editingTextId === element.id) return; event.preventDefault(); event.stopPropagation(); onSelectElement(element.id, page.id);
     const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return; const startX = event.clientX; const startY = event.clientY; const x = element.x; const y = element.y;
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -244,7 +265,7 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
     const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, point, page.id); setElementDraft(null); };
     window.addEventListener("pointermove", move); window.addEventListener("pointerup", end, { once: true });
   };
-  const beginResize = (event: ReactPointerEvent<HTMLButtonElement>, element: Extract<EditorElement, { type: "text" | "signature" }>) => {
+  const beginResize = (event: ReactPointerEvent<HTMLButtonElement>, element: Extract<EditorElement, { type: "text" | "signature" | "mark" }>) => {
     event.preventDefault(); event.stopPropagation(); const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return;
     const startW = element.width || .36; const startH = element.height || .2; const sx = event.clientX; const sy = event.clientY;
     let size = { width: startW, height: startH }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size });
@@ -259,11 +280,13 @@ function PagePreview({ source, page, placementMode, onPlace, focusMode, selected
       {!isOriginal && selectedElementId === element.id && <button className="text-box-resize" title={translate(language, "调整文字框大小")} onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); const rect = baseCanvas.current?.getBoundingClientRect(); if (!rect) return; const startW = element.width || .36; const startH = element.height || .2; const sx = event.clientX; const sy = event.clientY; let size = { width: startW, height: startH }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); const move = (e: globalThis.PointerEvent) => { size = { width: Math.max(.08, Math.min(1 - element.x, startW + (e.clientX - sx) / rect.width)), height: Math.max(.05, Math.min(1 - element.y, startH + (e.clientY - sy) / rect.height)) }; setElementDraft({ id: element.id, x: element.x, y: element.y, ...size }); }; const end = () => { window.removeEventListener("pointermove", move); onUpdateElement(element.id, size, page.id); setElementDraft(null); }; window.addEventListener("pointermove", move); window.addEventListener("pointerup", end, { once: true }); }}>◢</button>}
     </div>; })}
     {focusMode && bounds && page.elements.filter((element): element is Extract<EditorElement, { type: "signature" }> => element.type === "signature").map((element) => { const draft = elementDraft?.id === element.id ? elementDraft : element; return <div key={element.id} className={`signature-stamp-overlay ${selectedElementId === element.id ? "signature-stamp-selected" : ""}`} style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${(draft.width || element.width) * 100}%`, height: `${(draft.height || element.height) * 100}%` }} onPointerDown={(event) => beginMove(event, element)} onClick={(event) => { event.stopPropagation(); onSelectElement(element.id, page.id); }}><img src={element.dataUrl} alt={translate(language, "签名图片")}/>{selectedElementId === element.id && <button className="stamp-resize-handle" type="button" title={translate(language, "调整签名大小")} onPointerDown={(event) => beginResize(event, element)}>◢</button>}</div>; })}
+    {focusMode && bounds && page.elements.filter((element): element is Extract<EditorElement, { type: "mark" }> => element.type === "mark").map((element) => { const draft = elementDraft?.id === element.id ? elementDraft : element; return <div key={element.id} className={`mark-overlay ${selectedElementId === element.id ? "mark-overlay-selected" : ""}`} style={{ left: `${draft.x * 100}%`, top: `${draft.y * 100}%`, width: `${(draft.width || element.width) * 100}%`, height: `${(draft.height || element.height) * 100}%` }} onPointerDown={(event) => beginMove(event, element)} onClick={(event) => { event.stopPropagation(); onSelectElement(element.id, page.id); }}><svg viewBox="0 0 100 100" aria-label={element.symbol === "check" ? "Checkmark" : "Cross"}><path d={element.symbol === "check" ? "M 12 52 L 39 80 L 88 16" : "M 20 20 L 80 80 M 80 20 L 20 80"} fill="none" stroke={element.color} strokeWidth="11" strokeLinecap="round" strokeLinejoin="round"/></svg>{selectedElementId === element.id && <button className="stamp-resize-handle" type="button" title={translate(language, "调整标记大小")} onPointerDown={(event) => beginResize(event, element)}>◢</button>}</div>; })}
+    {focusMode && bounds && detectedCheckboxes.map((block) => { const edited = page.elements.find((element): element is DetectedCheckbox => element.type === "checkbox" && element.id === block.id); const checked = edited?.checked ?? block.checked; return <button key={block.id} type="button" className="native-checkbox-overlay" style={{ left: `${block.x * 100}%`, top: `${block.y * 100}%`, width: `${block.width * 100}%`, height: `${block.height * 100}%` }} aria-label={translate(language, checked ? "取消勾选复选框" : "勾选复选框")} aria-pressed={checked} onClick={(event) => { event.stopPropagation(); onToggleCheckbox(block, !checked); }}>{checked && <svg viewBox="0 0 100 100" aria-hidden="true"><path d="M 13 52 L 39 78 L 88 17"/></svg>}</button>; })}
      {focusMode && bounds && detectedText.filter((block) => !page.elements.some((element) => element.id === block.id)).map((block) => { const gridRowHeight = `${(block.gridLineHeight || block.fontSize * 1.4) * cssPageScale}px`; return <div key={block.id} className={`pdf-text-hitbox ${selectedElementId === block.id ? "pdf-text-hitbox-selected" : ""}`} style={{ left: `${block.x * 100}%`, top: `${block.y * 100}%`, width: `${block.width! * 100}%`, height: `${block.height! * 100}%`, fontFamily: block.fontFamily || "Arial", fontSize: `${block.fontSize * cssPageScale}px`, color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal", "--grid-row-height": gridRowHeight } as React.CSSProperties} onClick={(event) => { event.stopPropagation(); onSelectExisting(block); onEditText(block.id); }}>
        {editingTextId === block.id && <textarea className={block.multiline ? "multiline-grid-editor" : ""} autoFocus rows={block.multiline ? 4 : 1} aria-multiline={Boolean(block.multiline)} defaultValue={block.text} style={{ fontFamily: block.fontFamily || "Arial", fontSize: "inherit", color: block.color, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal" }} onClick={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onBlur={(event) => onCommitText(block.id, event.currentTarget.value, page.id)} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.value = block.text; event.currentTarget.blur(); } }} />}
      </div>; })}
     {loading && <span className="preview-loading">···</span>}
-    {placementMode && <span className="placement-hint">{translate(language, placementMode === "text" ? "点击页面放置文字" : "点击页面放置签名")}</span>}
+     {placementMode && <span className="placement-hint">{translate(language, placementMode === "text" ? "点击页面放置文字" : placementMode === "signature" ? "点击页面放置签名" : "点击页面放置勾号")}</span>}
   </div>;
 }
 
@@ -314,7 +337,7 @@ export default function App() {
   const pagesRef = useRef(pages); pagesRef.current = pages;
   const [selected, setSelected] = useState<string[]>([]);
   const [activePageId, setActivePageId] = useState("");
-  const [placementMode, setPlacementMode] = useState<"text" | "signature" | null>(null);
+  const [placementMode, setPlacementMode] = useState<"text" | "signature" | "check" | "cross" | null>(null);
   const [textValue, setTextValue] = useState("");
   const [textSize, setTextSize] = useState(14);
   const [textSizeInput, setTextSizeInput] = useState("14");
@@ -455,17 +478,17 @@ export default function App() {
     if (placementMode === "text") {
       if (!textValue.trim()) { setError(t("请先输入要添加的文字。")); setPlacementMode(null); return; }
       element = { id: uid(), type: "text", ...point, width: .36, height: .2, text: textValue, fontSize: textSize, color: textColor, fontFamily, bold, italic };
-    } else {
+    } else if (placementMode === "signature") {
       const dataUrl = signatureData || signatureImageData;
       if (!dataUrl) { setError(t("请先上传图片或在签名板上绘制签名。")); setPlacementMode(null); return; }
       const width = 0.28; const imageAspect = signatureImageSize.height / signatureImageSize.width;
       const height = Math.min(.35, width * imageAspect / Math.max(.1, pageAspect));
       element = { id: uid(), type: "signature", ...point, width, height, dataUrl };
-    }
+    } else { const size = .04; element = { id: uid(), type: "mark", x: Math.max(0, point.x - size / 2), y: Math.max(0, point.y - size / 2), width: size, height: size, symbol: placementMode, color: placementMode === "check" ? "#16834a" : "#bb3030" }; }
     setPagesAndDirty(pagesRef.current.map((page) => page.id === targetPage.id ? { ...page, elements: [...page.elements, element] } : page));
     setActivePageId(targetPage.id);
-    if (element.type === "text") setSelectedElementId(element.id);
-    setPlacementMode(null); setStatus(t(placementMode === "text" ? "文字已添加到页面。" : "签名已添加到页面。"));
+    setSelectedElementId(element.id);
+    setPlacementMode(null); setStatus(t(placementMode === "text" ? "文字已添加到页面。" : placementMode === "signature" ? "签名已添加到页面。" : "勾选标记已添加到页面。"));
   };
   const updateTextElement = (id: string, patch: Partial<ExistingTextBlock>, record = true, pageId?: string) => {
     const targetPageId = pageId || selectedExisting?.pageId || activePage?.id;
@@ -479,6 +502,16 @@ export default function App() {
   };
   const updateWorkspaceElement = (id: string, patch: Partial<EditorElement>, pageId: string) => {
     setPagesAndDirty(pagesRef.current.map((page) => page.id === pageId ? { ...page, elements: page.elements.map((element) => element.id === id ? { ...element, ...patch } as EditorElement : element) } : page));
+  };
+  const toggleNativeCheckbox = (block: DetectedCheckbox, checked: boolean) => {
+    const pageId = block.pageId || activePage?.id; if (!pageId) return;
+    setPagesAndDirty(pagesRef.current.map((page) => {
+      if (page.id !== pageId) return page;
+      const existing = page.elements.some((element) => element.type === "checkbox" && element.id === block.id);
+      const checkbox = { ...block, pageId, checked };
+      return { ...page, elements: existing ? page.elements.map((element) => element.type === "checkbox" && element.id === block.id ? checkbox : element) : [...page.elements, checkbox] };
+    }));
+    setSelectedElementId(block.id); setActivePageId(pageId);
   };
   const handleSignatureDraw = (dataUrl: string) => {
     setSignatureData(dataUrl); setSignatureImageFile(null); setSignatureImageData("");
@@ -536,7 +569,7 @@ export default function App() {
       const used = [...new Set(workspacePages.map((page) => page.sourceId))]; const form = new FormData();
       used.forEach((id) => { const source = sourceById.get(id); if (!source) throw new Error(t("页面引用的来源文件无效。")); form.append("files", source.file, source.file.name); });
       const fileIndex = new Map(used.map((id, index) => [id, index]));
-      const pageSpecs = await Promise.all(workspacePages.map(async (page) => ({ sourceIndex: fileIndex.get(page.sourceId), pageIndex: page.sourcePageIndex, rotation: page.rotation, overlay: sourceById.has(page.sourceId) ? await renderElementOverlay(page, sourceById.get(page.sourceId)!) : "", widgetEdits: page.elements.flatMap((element) => element.type === "text" && element.widgetName ? [{ name: element.widgetName, rect: element.widgetRect }] : []) })));
+      const pageSpecs = await Promise.all(workspacePages.map(async (page) => ({ sourceIndex: fileIndex.get(page.sourceId), pageIndex: page.sourcePageIndex, rotation: page.rotation, overlay: sourceById.has(page.sourceId) ? await renderElementOverlay(page, sourceById.get(page.sourceId)!) : "", widgetEdits: page.elements.flatMap((element) => element.type === "text" && element.widgetName ? [{ name: element.widgetName, rect: element.widgetRect }] : []), checkboxEdits: page.elements.flatMap((element) => element.type === "checkbox" ? [{ name: element.widgetName, rect: element.widgetRect, checked: element.checked, onValueName: element.onValueName }] : []) })));
       form.append("pages", JSON.stringify(pageSpecs));
       const response = await fetch("/api/workspace/compile", { method: "POST", body: form }); if (!response.ok) throw new Error(await responseError(response, language));
       const blob = await response.blob(); const verification = await openPdf(blob); const document = await verification.promise;
@@ -670,9 +703,9 @@ export default function App() {
   };
   const renderPagePreview = (workspacePage: WorkspacePage) => {
     const source = sourceById.get(workspacePage.sourceId);
-    return source ? <PagePreview source={source} page={workspacePage} placementMode={placementMode} onPlace={placeElement} focusMode={focusMode} selectedElementId={selectedElementId} editingTextId={editingTextId} onSelectElement={handleSelectElement} onSelectExisting={handleSelectExisting} onEditText={setEditingTextId} onCommitText={handleCommitText} onUpdateElement={updateWorkspaceElement} zoom={zoom} /> : null;
+    return source ? <PagePreview source={source} page={workspacePage} placementMode={placementMode} onPlace={placeElement} focusMode={focusMode} selectedElementId={selectedElementId} editingTextId={editingTextId} onSelectElement={handleSelectElement} onSelectExisting={handleSelectExisting} onEditText={setEditingTextId} onCommitText={handleCommitText} onUpdateElement={updateWorkspaceElement} onToggleCheckbox={toggleNativeCheckbox} zoom={zoom} /> : null;
   };
-  const focusEditorToolbar = <div className="focus-toolbar"><button className={`button ${placementMode === "text" ? "button-primary" : "button-outline"}`} disabled={!textValue.trim()} onClick={() => setPlacementMode(placementMode === "text" ? null : "text")}>＋ {t("添加文字框")}</button><input className="new-text-content" aria-label={t("新文字内容")} value={textValue} onChange={(event) => setTextValue(event.target.value)} placeholder={t("输入要放到 PDF 上的文字")} /><select aria-label={t("选中文字字体")} value={fontFamily} onChange={(event) => { setFontFamily(event.target.value); applySelectedTextStyle({ fontFamily: event.target.value }); }}><option>Arial</option><option>Georgia</option><option>Times New Roman</option><option>Courier New</option></select><label>{t("字号")}<input aria-label={t("选中文字字号")} type="number" min="6" max="96" step="1" value={textSizeInput} onChange={(event) => setTextSizeInput(event.target.value)} onBlur={() => { const parsed = Number(textSizeInput); const value = Number.isFinite(parsed) && parsed > 0 ? Math.max(6, Math.min(96, parsed)) : textSize; setTextSize(value); setTextSizeInput(String(value)); applySelectedTextStyle({ fontSize: value }); }} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label><label>{t("颜色")}<input aria-label={t("选中文字颜色")} type="color" value={textColor} onChange={(event) => { setTextColor(event.target.value); applySelectedTextStyle({ color: event.target.value }); }} /></label><button className={`button button-small ${bold ? "button-primary" : "button-outline"}`} title={t("应用到选中的 PDF 文字或文字框")} disabled={!selectedElementId} onClick={() => { const value = !bold; setBold(value); applySelectedTextStyle({ bold: value }); }}><b>B</b></button><button className={`button button-small ${italic ? "button-primary" : "button-outline"}`} title={t("应用到选中的 PDF 文字或文字框")} disabled={!selectedElementId} onClick={() => { const value = !italic; setItalic(value); applySelectedTextStyle({ italic: value }); }}><i>I</i></button><button className="button button-outline" disabled={!selectedElementId} onClick={removeSelectedElement}>{t("删除选中内容")}</button><button className={`button button-outline ${placementMode === "signature" ? "button-primary" : ""}`} onClick={() => setPlacementMode(placementMode === "signature" ? null : "signature")}>{t("签名")}</button><button className="button button-outline" onClick={() => signatureImageInput.current?.click()}>＋ {t("上传签名图片")}</button><label className="stamp-background-toggle"><input type="checkbox" checked={removeLightImageBackground} onChange={(event) => setRemoveLightImageBackground(event.target.checked)} />{t("去除浅色背景")}</label><small className="existing-text-help">{selectedElementId ? t("样式会应用到当前选中的 PDF 文字") : t("先单击 PDF 文字或文字框，再调整字体、字号和颜色")}</small><button className="button button-primary" onClick={() => { setFocusMode(false); setShowPages(false); setPlacementMode(null); setTool("organize"); }}>{t("完成")}</button></div>;
+  const focusEditorToolbar = <div className="focus-toolbar"><button className={`button ${placementMode === "text" ? "button-primary" : "button-outline"}`} disabled={!textValue.trim()} onClick={() => setPlacementMode(placementMode === "text" ? null : "text")}>＋ {t("添加文字框")}</button><input className="new-text-content" aria-label={t("新文字内容")} value={textValue} onChange={(event) => setTextValue(event.target.value)} placeholder={t("输入要放到 PDF 上的文字")} /><select aria-label={t("选中文字字体")} value={fontFamily} onChange={(event) => { setFontFamily(event.target.value); applySelectedTextStyle({ fontFamily: event.target.value }); }}><option>Arial</option><option>Georgia</option><option>Times New Roman</option><option>Courier New</option></select><label>{t("字号")}<input aria-label={t("选中文字字号")} type="number" min="6" max="96" step="1" value={textSizeInput} onChange={(event) => setTextSizeInput(event.target.value)} onBlur={() => { const parsed = Number(textSizeInput); const value = Number.isFinite(parsed) && parsed > 0 ? Math.max(6, Math.min(96, parsed)) : textSize; setTextSize(value); setTextSizeInput(String(value)); applySelectedTextStyle({ fontSize: value }); }} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} /></label><label>{t("颜色")}<input aria-label={t("选中文字颜色")} type="color" value={textColor} onChange={(event) => { setTextColor(event.target.value); applySelectedTextStyle({ color: event.target.value }); }} /></label><button className={`button button-small ${bold ? "button-primary" : "button-outline"}`} title={t("应用到选中的 PDF 文字或文字框")} disabled={!selectedElementId} onClick={() => { const value = !bold; setBold(value); applySelectedTextStyle({ bold: value }); }}><b>B</b></button><button className={`button button-small ${italic ? "button-primary" : "button-outline"}`} title={t("应用到选中的 PDF 文字或文字框")} disabled={!selectedElementId} onClick={() => { const value = !italic; setItalic(value); applySelectedTextStyle({ italic: value }); }}><i>I</i></button><button className="button button-outline" disabled={!selectedElementId} onClick={removeSelectedElement}>{t("删除选中内容")}</button><button className={`button button-outline ${placementMode === "signature" ? "button-primary" : ""}`} onClick={() => setPlacementMode(placementMode === "signature" ? null : "signature")}>{t("签名")}</button><button className={`button button-outline ${placementMode === "check" ? "button-primary" : ""}`} onClick={() => setPlacementMode(placementMode === "check" ? null : "check")}>{t("添加勾号")}</button><button className={`button button-outline ${placementMode === "cross" ? "button-primary" : ""}`} onClick={() => setPlacementMode(placementMode === "cross" ? null : "cross")}>{t("添加叉号")}</button><button className="button button-outline" onClick={() => signatureImageInput.current?.click()}>＋ {t("上传签名图片")}</button><label className="stamp-background-toggle"><input type="checkbox" checked={removeLightImageBackground} onChange={(event) => setRemoveLightImageBackground(event.target.checked)} />{t("去除浅色背景")}</label><small className="existing-text-help">{selectedElementId ? t("样式会应用到当前选中的 PDF 文字") : t("先单击 PDF 文字或文字框，再调整字体、字号和颜色")}</small><button className="button button-primary" onClick={() => { setFocusMode(false); setShowPages(false); setPlacementMode(null); setTool("organize"); }}>{t("完成")}</button></div>;
 
   const tools: Tool[] = ["merge", "replace", "rotate", "organize", "editText", "pdfToWord", "batch"];
   return <LanguageContext.Provider value={language}><div className="app-shell unified-shell" onDragOver={(event) => event.preventDefault()} onDrop={onRootDrop}>
