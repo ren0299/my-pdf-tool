@@ -6,7 +6,7 @@
 
 ## 功能
 
-- **合并 PDF：** 拖入多个文件、调整顺序后合并并下载。
+- **导入与合并：** 将 PDF、Word 文档或图片加入同一页面工作区，调整顺序后另存为新的 PDF。每张图片会转换为单独页面；Word 转换需要本机安装 LibreOffice。
 - **替换页面：** 目标页和来源页支持连续或非连续页码；可以从多个 PDF 选择来源，并预览替换前后的页面。
 - **页面缩略图：** 在浏览器中预览页面，缩略图选择会同步到页码输入框。
 - **旋转页面：** 可旋转单页、所选页面或全部页面；缩略图会显示待处理方向。
@@ -23,7 +23,7 @@
 ## 技术栈
 
 - 前端：React、TypeScript、Vite、PDF.js，以及用于本机生成 Word 文档的 `docx`。
-- 本地 API 与 PDF 引擎：Python、FastAPI 和 pypdf。
+- 本地 API 与 PDF 引擎：Python、FastAPI、Pillow 和 pypdf。导入 Word 转 PDF 需要 LibreOffice。
 - 页面预览：PDF.js 在浏览器中渲染；文档处理由本机 API 完成。
 
 ## 安装与启动（Windows）

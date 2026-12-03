@@ -6,7 +6,7 @@ A local PDF page management app with a React/TypeScript interface and a Python p
 
 ## Features
 
-- **Merge PDFs:** Drop multiple files, reorder them, then merge and download.
+- **Import and merge:** Add PDFs, Word documents, or images to the shared page workspace, reorder them, then save the combined result as a new PDF. Images become individual pages. Word conversion uses LibreOffice installed on this computer.
 - **Replace pages:** Select contiguous or non-contiguous target and source pages. Sources can come from multiple PDFs, with a before-and-after preview.
 - **Page thumbnails:** Preview pages in the browser and synchronize thumbnail selections with page-number fields.
 - **Rotate pages:** Rotate individual pages, selected pages, or every page. The thumbnail workspace shows pending orientation changes.
@@ -23,7 +23,7 @@ A local PDF page management app with a React/TypeScript interface and a Python p
 ## Technology
 
 - Frontend: React, TypeScript, Vite, PDF.js, and `docx` for local Word document generation.
-- Local API and PDF engine: Python, FastAPI, and pypdf.
+- Local API and PDF engine: Python, FastAPI, Pillow, and pypdf. Word-to-PDF import requires LibreOffice.
 - Preview: PDF.js renders pages in the browser; document processing runs through the local API.
 
 ## Install and run (Windows)

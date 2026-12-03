@@ -5,6 +5,8 @@ from __future__ import annotations
 from io import BytesIO
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 from urllib.parse import quote
 import zipfile
@@ -13,6 +15,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps
 
 from pdf_operations import assemble_workspace, merge_pdfs, replace_selected_pages, rotate_pdf_pages
 
@@ -78,6 +81,68 @@ async def merge(files: list[UploadFile] = File(...)):
         return _response(await run_in_threadpool(process), "merged.pdf")
     except Exception as exc:
         raise _handle_pdf_error(exc) from exc
+
+
+@app.post("/api/import/convert")
+async def convert_import_file(file: UploadFile = File(...)):
+    """Convert a local image or Word document into PDF pages for the workspace."""
+    filename = Path((file.filename or "document").replace("\\", "/")).name
+    suffix = Path(filename).suffix.lower()
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail=f"文件为空：{filename}")
+
+    if suffix in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}:
+        try:
+            with Image.open(BytesIO(content)) as image:
+                frames = []
+                for frame_index in range(getattr(image, "n_frames", 1)):
+                    image.seek(frame_index)
+                    frame = ImageOps.exif_transpose(image.copy())
+                    if frame.mode in {"RGBA", "LA"} or "transparency" in frame.info:
+                        rgba = frame.convert("RGBA")
+                        background = Image.new("RGBA", rgba.size, "white")
+                        background.alpha_composite(rgba)
+                        frame = background.convert("RGB")
+                    else:
+                        frame = frame.convert("RGB")
+                    frames.append(frame)
+                if not frames:
+                    raise ValueError("图片没有可导入的页面。")
+                output = BytesIO()
+                frames[0].save(output, format="PDF", save_all=True, append_images=frames[1:], resolution=150)
+                return _response(output.getvalue(), f"{Path(filename).stem}.pdf")
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"无法读取图片 {filename}：{exc}") from exc
+
+    if suffix not in {".doc", ".docx", ".odt", ".rtf"}:
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型：{suffix or filename}")
+    office = shutil.which("libreoffice") or shutil.which("soffice")
+    if not office:
+        raise HTTPException(status_code=501, detail="转换 Word 文件需要安装 LibreOffice；PDF 和图片仍可直接导入。")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="pdf-tool-import-") as temp:
+            folder = Path(temp)
+            input_path = folder / filename
+            input_path.write_bytes(content)
+            profile = (folder / "lo-profile").as_uri()
+            result = subprocess.run(
+                [office, "--headless", f"-env:UserInstallation={profile}", "--convert-to", "pdf", "--outdir", str(folder), str(input_path)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            output_path = folder / f"{input_path.stem}.pdf"
+            if result.returncode != 0 or not output_path.is_file():
+                detail = (result.stderr or result.stdout).strip()
+                raise ValueError(detail or "LibreOffice 无法转换该文档。")
+            return _response(output_path.read_bytes(), f"{input_path.stem}.pdf")
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(status_code=504, detail="Word 文档转换超时；请尝试较小的文件。") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"无法转换 Word 文件 {filename}：{exc}") from exc
 
 
 @app.post("/api/workspace/compile")

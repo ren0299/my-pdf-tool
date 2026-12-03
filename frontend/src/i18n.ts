@@ -2,6 +2,18 @@ export type Language = "en" | "zh";
 
 const english: Record<string, string> = {
   "新建 / 清空": "New / Clear",
+  "添加 / 合并文件": "Add / Merge Files",
+  "添加 PDF、Word 或图片": "Add PDF, Word, or Images",
+  "添加文件": "Add Files",
+  "Word 文档会转换为 PDF 页面；图片会按每张图片生成一页。": "Word documents are converted to PDF pages; each image becomes a page.",
+  "Word 转换需要本机安装 LibreOffice；PDF 和图片可直接使用。": "Word conversion requires LibreOffice on this computer. PDFs and images work directly.",
+  "将 PDF、Word 或图片拖放到此处": "Drop PDFs, Word files, or images here",
+  "Word 文件将转换为 PDF；图片会各自生成页面，再在同一工作区进行合并与编辑。": "Word files are converted to PDF and images become pages, ready to combine and edit in this workspace.",
+  "支持 PDF、Word 和常见图片格式。": "Supported: PDF, Word, and common image formats.",
+  "正在转换文件 {name}…": "Converting {name}…",
+  "已导入 {files} 个文件，共 {pages} 页。": "Imported {files} files with {pages} pages.",
+  "转换 Word 文件需要安装 LibreOffice；PDF 和图片仍可直接导入。": "Word conversion requires LibreOffice. PDFs and images can still be imported directly.",
+  "Word 文档转换超时；请尝试较小的文件。": "Word conversion timed out. Try a smaller file.",
   "点击重新排序到指定页码": "Click to reorder to a specific page number",
   "跳转到页码": "Move to page number",
   "第 {page} 页，点击输入目标页码": "Page {page}; click to enter a target page number",
