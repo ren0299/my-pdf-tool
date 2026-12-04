@@ -292,6 +292,84 @@ def _apply_checkbox_edits(page, checkbox_edits: Iterable[object]) -> None:
         field[NameObject("/V")] = selected_state or NameObject("/Off")
 
 
+def _inherited_widget_value(widget, key: str):
+    current = widget
+    visited = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        value = current.get(key)
+        if value is not None:
+            return value
+        parent = current.get("/Parent")
+        current = parent.get_object() if parent is not None and hasattr(parent, "get_object") else parent
+    return None
+
+
+def _flatten_checkbox_widgets(page) -> list[tuple[float, float, float, float, bool]]:
+    """Turn small native checkbox widgets into stable page graphics before export."""
+    annotations = page.get("/Annots")
+    if not annotations:
+        return []
+    marks: list[tuple[float, float, float, float, bool]] = []
+    retained = ArrayObject()
+    for reference in annotations:
+        widget = reference.get_object()
+        if str(widget.get("/Subtype", "")) != "/Widget" or str(_inherited_widget_value(widget, "/FT") or "") != "/Btn":
+            retained.append(reference)
+            continue
+        flags = int(_inherited_widget_value(widget, "/Ff") or 0)
+        rect = widget.get("/Rect")
+        if flags & (32768 | 65536) or not rect or len(rect) != 4:
+            retained.append(reference)
+            continue
+        x0, y0, x1, y1 = (float(value) for value in rect)
+        width = abs(x1 - x0)
+        height = abs(y1 - y0)
+        aspect = width / height if height else 0
+        if width <= 0 or height <= 0 or width > 26 or height > 26 or not .65 <= aspect <= 1.55:
+            retained.append(reference)
+            continue
+        appearance_state = widget.get("/AS")
+        field_value = _inherited_widget_value(widget, "/V")
+        checked = str(appearance_state or field_value or "/Off") != "/Off"
+        marks.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), checked))
+    if retained:
+        page[NameObject("/Annots")] = retained
+    elif NameObject("/Annots") in page:
+        del page[NameObject("/Annots")]
+    return marks
+
+
+def _draw_flattened_checkboxes(writer, page, marks: Iterable[tuple[float, float, float, float, bool]]) -> None:
+    commands = []
+    for x0, y0, x1, y1, checked in marks:
+        width = x1 - x0
+        height = y1 - y0
+        border = max(.45, min(width, height) * .065)
+        commands.append(f"q 1 1 1 rg 0 0 0 RG {border:.3f} w {x0:.3f} {y0:.3f} {width:.3f} {height:.3f} re B Q")
+        if checked:
+            line = max(.8, min(width, height) * .12)
+            commands.append(
+                f"q 0 0 0 RG {line:.3f} w 1 J 1 j "
+                f"{x0 + width * .15:.3f} {y0 + height * .50:.3f} m "
+                f"{x0 + width * .40:.3f} {y0 + height * .23:.3f} l "
+                f"{x0 + width * .86:.3f} {y0 + height * .82:.3f} l S Q"
+            )
+    if not commands:
+        return
+    content = DecodedStreamObject()
+    content.set_data(("\n".join(commands)).encode("ascii"))
+    content_reference = writer._add_object(content)
+    previous = page.get("/Contents")
+    if previous is None:
+        contents = ArrayObject()
+    else:
+        resolved = previous.get_object() if hasattr(previous, "get_object") else previous
+        contents = ArrayObject(resolved) if isinstance(resolved, ArrayObject) else ArrayObject([previous])
+    contents.append(content_reference)
+    page[NameObject("/Contents")] = contents
+
+
 def save_validated_pdf(
     data: bytes,
     output_path: str | Path,
@@ -378,11 +456,13 @@ def assemble_workspace(payloads: Iterable[bytes], page_specs: list[dict]) -> tup
         page = copy.copy(source.pages[page_index])
         _apply_checkbox_edits(page, spec.get("checkboxEdits", []))
         _remove_edited_widgets(page, spec.get("widgetEdits", []))
-        if rotation:
-            page.rotate(rotation)
-        if page.rotation:
-            page.transfer_rotation_to_content()
+        flattened_checkboxes = _flatten_checkbox_widgets(page)
         output_page = writer.add_page(page)
+        _draw_flattened_checkboxes(writer, output_page, flattened_checkboxes)
+        if rotation:
+            output_page.rotate(rotation)
+        if output_page.rotation:
+            output_page.transfer_rotation_to_content()
         overlay = str(spec.get("overlay", ""))
         if overlay:
             try:
