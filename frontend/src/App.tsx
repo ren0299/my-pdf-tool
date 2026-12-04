@@ -129,7 +129,13 @@ function drawElements(ctx: CanvasRenderingContext2D, width: number, height: numb
       if (element.originalText !== undefined && !element.widgetName) { ctx.save(); ctx.fillStyle = "#ffffff"; ctx.fillRect(x, y, maxWidth, boxHeight); ctx.restore(); }
       ctx.fillStyle = element.color; ctx.font = `${element.italic ? "italic " : ""}${element.bold ? "bold " : ""}${element.fontSize * scale}px "${element.fontFamily || "Arial"}", sans-serif`;
       const gridAligned = Boolean(element.multiline && element.gridLineHeight); const lineHeight = (gridAligned ? element.gridLineHeight! : element.fontSize * 1.2) * scale; const inset = gridAligned ? 0 : Math.max(2, element.fontSize * scale * 0.16); const availableWidth = Math.max(1, maxWidth - inset * 2);
-      const fontSize = element.fontSize * scale; const metrics = ctx.measureText("Mg"); const baselineOffset = Math.max(0, (lineHeight - fontSize) / 2) + (metrics.actualBoundingBoxAscent || fontSize * .8);
+      const fontSize = element.fontSize * scale; const metrics = ctx.measureText("Mg");
+      // Match the browser's textarea line box: center the font's full ascent/descent
+      // metrics in each PDF grid row. Using only the glyph's actual ascent placed
+      // text higher after blur, when the canvas replaced the live textarea.
+      const fontAscent = metrics.fontBoundingBoxAscent || metrics.actualBoundingBoxAscent || fontSize * .8;
+      const fontDescent = metrics.fontBoundingBoxDescent || metrics.actualBoundingBoxDescent || fontSize * .2;
+      const baselineOffset = Math.max(0, (lineHeight - fontAscent - fontDescent) / 2) + fontAscent;
       ctx.textBaseline = gridAligned ? "alphabetic" : "top";
       ctx.save(); ctx.beginPath(); ctx.rect(x, y, maxWidth, boxHeight); ctx.clip();
       const lines: string[] = [];
