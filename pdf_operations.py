@@ -36,8 +36,22 @@ def open_pdf(path: str | Path):
     if not path.is_file():
         raise FileNotFoundError(f"找不到 PDF 文件：\n{path}")
     reader = PdfReader(str(path), strict=True)
+    return _unlock_pdf_reader(reader, str(path))
+
+
+def _unlock_pdf_reader(reader, label: str = "PDF"):
+    """Unlock permission-encrypted PDFs that have an empty open password."""
     if reader.is_encrypted:
-        raise ValueError(f"暂不支持加密 PDF：\n{path}")
+        try:
+            unlocked = reader.decrypt("")
+        except Exception as exc:
+            raise ValueError(
+                f"{label} 需要打开密码。请先在 PDF 阅读器中解锁并另存为副本，再重新导入。"
+            ) from exc
+        if not unlocked:
+            raise ValueError(
+                f"{label} 需要打开密码。请先在 PDF 阅读器中解锁并另存为副本，再重新导入。"
+            )
     return reader
 
 
@@ -340,11 +354,12 @@ def merge_pdfs(
 def assemble_workspace(payloads: Iterable[bytes], page_specs: list[dict]) -> tuple[bytes, int]:
     """Compile an ordered workspace of source PDF pages into one validated PDF."""
     _require_pypdf()
-    sources = [PdfReader(BytesIO(payload), strict=True) for payload in payloads]
+    sources = [
+        _unlock_pdf_reader(PdfReader(BytesIO(payload), strict=True), f"来源 PDF {index + 1}")
+        for index, payload in enumerate(payloads)
+    ]
     if not sources:
         raise ValueError("请先添加 PDF 文件。")
-    if any(reader.is_encrypted for reader in sources):
-        raise ValueError("暂不支持加密 PDF。")
     if not page_specs:
         raise ValueError("工作区至少需要一页。")
 
