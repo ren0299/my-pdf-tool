@@ -353,6 +353,7 @@ export default function App() {
   const [bold, setBold] = useState(false);
   const [italic, setItalic] = useState(false);
   const [wordLayoutMode, setWordLayoutMode] = useState<WordLayoutMode>("layout");
+  const [formExportMode, setFormExportMode] = useState<"preserve" | "flatten">("preserve");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [sources, setSources] = useState<SourcePdf[]>([]);
@@ -556,12 +557,13 @@ export default function App() {
     setSelectedElementId(""); setSelectedExisting(null); setEditingTextId("");
   };
   const renderElementOverlay = async (page: WorkspacePage, source: SourcePdf) => {
-    if (!page.elements.length) return "";
+    const overlayElements = page.elements.filter((element) => element.type === "signature" || element.type === "mark" || (element.type === "text" && !element.widgetName) || (element.type === "checkbox" && !element.widgetName));
+    if (!overlayElements.length) return "";
     const pdfPage = await source.pdf.getPage(page.sourcePageIndex + 1); const rotation = ((pdfPage.rotate + page.rotation) % 360 + 360) % 360;
     const viewport = pdfPage.getViewport({ scale: 2, rotation }); const canvas = document.createElement("canvas");
     canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
     const ctx = canvas.getContext("2d"); if (!ctx) return "";
-    await drawElements(ctx, canvas.width, canvas.height, viewport.scale, page.elements);
+    await drawElements(ctx, canvas.width, canvas.height, viewport.scale, overlayElements);
     return canvas.toDataURL("image/png");
   };
 
@@ -597,13 +599,11 @@ export default function App() {
       const fileIndex = new Map(used.map((id, index) => [id, index]));
       const pageSpecs = await Promise.all(workspacePages.map(async (page) => {
         const checkboxEdits = page.elements.flatMap((element) => element.type === "checkbox" ? [{ name: element.widgetName, rect: element.widgetRect, checked: element.checked, color: element.color || markColor, onValueName: element.onValueName }] : []);
-        const widgetEdits = [
-          ...page.elements.flatMap((element) => element.type === "text" && element.widgetName ? [{ name: element.widgetName, rect: element.widgetRect }] : []),
-          ...checkboxEdits.map(({ rect }) => ({ rect })),
-        ];
+        const widgetEdits = page.elements.flatMap((element) => element.type === "text" && element.widgetName ? [{ name: element.widgetName, rect: element.widgetRect, value: element.text }] : []);
         return { sourceIndex: fileIndex.get(page.sourceId), pageIndex: page.sourcePageIndex, rotation: page.rotation, overlay: sourceById.has(page.sourceId) ? await renderElementOverlay(page, sourceById.get(page.sourceId)!) : "", widgetEdits, checkboxEdits };
       }));
       form.append("pages", JSON.stringify(pageSpecs));
+      form.append("formMode", formExportMode);
       const response = await fetch("/api/workspace/compile", { method: "POST", body: form }); if (!response.ok) throw new Error(await responseError(response, language));
       const blob = await response.blob(); const verification = await openPdf(blob); const document = await verification.promise;
       const actualPages = document.numPages; await verification.destroy();
@@ -774,7 +774,7 @@ export default function App() {
       <div className="sidebar-bottom"><div className="local-badge"><span />{t("本地工作区")}</div><div className="sidebar-privacy"><div className="privacy-icon">◉</div><div><strong>{t("本机处理")}</strong><p>{t("文件只发送到此电脑上的本地服务。")}</p></div></div></div>
     </aside>
     <main className="main-shell unified-main">
-      <header className="topbar unified-topbar"><div className="topbar-title"><button className="menu-toggle" aria-label={t("打开导航菜单")} aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(true)}>☰</button><div className="document-title"><strong>{sources[0]?.file.name || t("未命名工作区")}</strong><span>{translateFormat(language, "{count} 页", { count: pages.length })}{dirty ? ` · ${t("未保存更改")}` : ""}</span></div><button className="button button-outline button-small new-clear-button" aria-label={t("新建 / 清空")} title={t("清空工作区") } disabled={busy} onClick={requestClearWorkspace}>{t("新建 / 清空")}</button></div><div className="topbar-actions"><button className="button button-outline button-small" disabled={!past.length || busy} onClick={() => void applyHistory("undo")}>↶ {t("撤销")}</button><button className="button button-outline button-small" disabled={!future.length || busy} onClick={() => void applyHistory("redo")}>↷ {t("重做")}</button><button className="button button-outline button-small" disabled={!pages.length || busy || !sources.some((source) => source.handle && pages.some((page) => page.sourceId === source.id))} title={t("使用打开时保留的文件句柄安全覆盖原始 PDF")} onClick={() => void replaceOriginal()}>{t("替换原文件")}</button><button className="button button-primary button-small" disabled={!pages.length || busy} onClick={() => void saveAs()}>{t("另存为")}</button><button className="language-toggle" onClick={() => setLanguage(language === "en" ? "zh" : "en")}>{language === "en" ? "中文" : "EN"}</button></div></header>
+      <header className="topbar unified-topbar"><div className="topbar-title"><button className="menu-toggle" aria-label={t("打开导航菜单")} aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(true)}>☰</button><div className="document-title"><strong>{sources[0]?.file.name || t("未命名工作区")}</strong><span>{translateFormat(language, "{count} 页", { count: pages.length })}{dirty ? ` · ${t("未保存更改")}` : ""}</span></div><button className="button button-outline button-small new-clear-button" aria-label={t("新建 / 清空")} title={t("清空工作区") } disabled={busy} onClick={requestClearWorkspace}>{t("新建 / 清空")}</button></div><div className="topbar-actions"><button className="button button-outline button-small" disabled={!past.length || busy} onClick={() => void applyHistory("undo")}>↶ {t("撤销")}</button><button className="button button-outline button-small" disabled={!future.length || busy} onClick={() => void applyHistory("redo")}>↷ {t("重做")}</button><button className="button button-outline button-small" disabled={!pages.length || busy || !sources.some((source) => source.handle && pages.some((page) => page.sourceId === source.id))} title={t("使用打开时保留的文件句柄安全覆盖原始 PDF")} onClick={() => void replaceOriginal()}>{t("替换原文件")}</button><select className="form-export-mode" aria-label={t("表单导出模式")} title={t("表单导出模式")} value={formExportMode} onChange={(event) => setFormExportMode(event.target.value as "preserve" | "flatten")}><option value="preserve">{t("保留交互表单")}</option><option value="flatten">{t("扁平化表单")}</option></select><button className="button button-primary button-small" disabled={!pages.length || busy} onClick={() => void saveAs()}>{t("另存为")}</button><button className="language-toggle" onClick={() => setLanguage(language === "en" ? "zh" : "en")}>{language === "en" ? "中文" : "EN"}</button></div></header>
       <div className="work-area unified-work-area">
       {!focusMode && <div className="workspace-toolbar"><div><span className="eyebrow">{t("文档工作区")}</span><h1>{currentTool.title}</h1><p>{currentTool.subtitle}</p></div><div className="workspace-actions"><button className="button button-outline" onClick={openOriginal}>{t("打开原文件")}</button><button className="button button-primary" onClick={pickAddFiles}>＋ {t("添加文件")}</button></div></div>}
         {tool === "pdfToWord" ? <section className="panel word-export-panel">

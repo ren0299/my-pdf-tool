@@ -7,6 +7,7 @@ import copy
 from io import BytesIO
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Callable, Iterable
 import zlib
@@ -16,7 +17,7 @@ from PIL import Image
 try:
     from pypdf import PdfReader, PdfWriter
     from pypdf._page import PageObject
-    from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+    from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject, TextStringObject
 except ImportError:
     PdfReader = PdfWriter = None
     ArrayObject = None
@@ -154,60 +155,31 @@ def _merge_png_overlay(writer, page, data: str) -> None:
     page.merge_page(overlay_page)
 
 
-def _remove_edited_widgets(page, widget_edits: Iterable[object]) -> None:
-    """Remove edited widgets by field name or their source-PDF rectangle."""
-    names: set[str] = set()
-    rectangles: list[tuple[float, float, float, float]] = []
-    for edit in widget_edits:
-        if isinstance(edit, dict):
-            name = edit.get("name")
-            rect = edit.get("rect")
-            if name:
-                names.add(str(name))
-            if isinstance(rect, (list, tuple)) and len(rect) == 4:
-                try:
-                    rectangles.append(tuple(float(value) for value in rect))
-                except (TypeError, ValueError):
-                    pass
-        elif edit:
-            names.add(str(edit))
-    if not names and not rectangles:
+def _ensure_checkbox_off_appearance(writer, widget, rect) -> None:
+    appearance = widget.get("/AP")
+    appearance = appearance.get_object() if appearance is not None and hasattr(appearance, "get_object") else appearance
+    normal = appearance.get("/N") if appearance else None
+    normal = normal.get_object() if normal is not None and hasattr(normal, "get_object") else normal
+    if normal is None or "/Off" in {str(key) for key in normal.keys()}:
         return
-    annotations = page.get("/Annots")
-    if not annotations:
-        return
-    retained = ArrayObject()
-    for reference in annotations:
-        annotation = reference.get_object()
-        if str(annotation.get("/Subtype", "")) != "/Widget":
-            retained.append(reference)
-            continue
-        parts = []
-        current = annotation
-        visited = set()
-        while current is not None and id(current) not in visited:
-            visited.add(id(current))
-            name = current.get("/T")
-            if name:
-                parts.append(str(name))
-            parent = current.get("/Parent")
-            current = parent.get_object() if parent is not None and hasattr(parent, "get_object") else parent
-        full_name = ".".join(reversed(parts))
-        rect = annotation.get("/Rect")
-        annotation_rect = tuple(float(value) for value in rect) if rect and len(rect) == 4 else None
-        matches_rect = annotation_rect is not None and any(
-            all(abs(actual - expected) <= 1.0 for actual, expected in zip(annotation_rect, target))
-            for target in rectangles
-        )
-        if full_name not in names and not matches_rect:
-            retained.append(reference)
-    if retained:
-        page[NameObject("/Annots")] = retained
-    elif NameObject("/Annots") in page:
-        del page[NameObject("/Annots")]
+    width = max(1.0, float(rect[2]) - float(rect[0])) if rect else 10.0
+    height = max(1.0, float(rect[3]) - float(rect[1])) if rect else 10.0
+    border = min(width, height) * .07
+    off_appearance = DecodedStreamObject()
+    off_appearance.update({
+        NameObject("/Type"): NameObject("/XObject"),
+        NameObject("/Subtype"): NameObject("/Form"),
+        NameObject("/FormType"): NumberObject(1),
+        NameObject("/BBox"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(round(width)), NumberObject(round(height))]),
+        NameObject("/Resources"): DictionaryObject(),
+    })
+    off_appearance.set_data(
+        f"q 1 1 1 rg 0 0 {width:.3f} {height:.3f} re f 0 0 0 RG {border:.3f} w {border / 2:.3f} {border / 2:.3f} {max(0, width - border):.3f} {max(0, height - border):.3f} re S Q".encode("ascii")
+    )
+    normal[NameObject("/Off")] = writer._add_object(off_appearance)
 
 
-def _apply_checkbox_edits(page, checkbox_edits: Iterable[object]) -> None:
+def _apply_checkbox_edits(writer, page, checkbox_edits: Iterable[object]) -> None:
     """Update native AcroForm checkbox appearance and field values in place."""
     edits = [edit for edit in checkbox_edits if isinstance(edit, dict)]
     annotations = page.get("/Annots")
@@ -221,7 +193,7 @@ def _apply_checkbox_edits(page, checkbox_edits: Iterable[object]) -> None:
         except (TypeError, ValueError):
             target_rect = None
         parsed.append((str(edit.get("name", "")), target_rect, bool(edit.get("checked")), str(edit.get("onValueName", "")).lstrip("/"), str(edit.get("color", ""))))
-    grouped_values: dict[int, tuple[object, NameObject | None]] = {}
+    grouped_values: dict[object, tuple[object, NameObject | None]] = {}
     for reference in annotations:
         widget = reference.get_object()
         if str(widget.get("/Subtype", "")) != "/Widget":
@@ -252,6 +224,7 @@ def _apply_checkbox_edits(page, checkbox_edits: Iterable[object]) -> None:
         available_states = [str(key).lstrip("/") for key in normal.keys()] if hasattr(normal, "keys") else []
         on_value = requested_on_value if requested_on_value in available_states else next((state for state in available_states if state != "Off"), requested_on_value or "Yes")
         state = NameObject(f"/{on_value}" if checked else "/Off")
+        _ensure_checkbox_off_appearance(writer, widget, actual_rect)
         widget[NameObject("/AS")] = state
         if checked and color.startswith("#") and len(color) == 7 and normal is not None and on_value in available_states:
             try:
@@ -274,22 +247,30 @@ def _apply_checkbox_edits(page, checkbox_edits: Iterable[object]) -> None:
                     f"{widget_width * .88:.3f} {widget_height * .84:.3f} l S Q"
                 )
                 mark.set_data(path.encode("ascii"))
-                normal[NameObject(f"/{on_value}")] = mark
+                normal[NameObject(f"/{on_value}")] = writer._add_object(mark)
             except (TypeError, ValueError):
                 pass
-        current = widget
-        visited.clear()
-        while current is not None and id(current) not in visited:
-            visited.add(id(current))
-            if current is widget or current.get("/T") is not None or current.get("/FT") is not None:
-                current_id = id(current)
-                prior = grouped_values.get(current_id)
-                if prior is None or checked:
-                    grouped_values[current_id] = (current, state if checked else None)
-            parent = current.get("/Parent")
-            current = parent.get_object() if parent is not None and hasattr(parent, "get_object") else parent
-    for field, selected_state in grouped_values.values():
-        field[NameObject("/V")] = selected_state or NameObject("/Off")
+        identity, field = _field_identity(widget)
+        prior = grouped_values.get(identity)
+        if prior is None or checked:
+            grouped_values[identity] = (field, state if checked else None)
+    for identity, (field, selected_state) in grouped_values.items():
+        selected_state = selected_state or NameObject("/Off")
+        field[NameObject("/V")] = selected_state
+        for output_page in writer.pages:
+            for reference in output_page.get("/Annots", []):
+                candidate = reference.get_object()
+                if str(candidate.get("/Subtype", "")) != "/Widget" or _field_identity(candidate)[0] != identity:
+                    continue
+                candidate_rect = candidate.get("/Rect")
+                candidate_rect = tuple(float(value) for value in candidate_rect) if candidate_rect and len(candidate_rect) == 4 else None
+                _ensure_checkbox_off_appearance(writer, candidate, candidate_rect)
+                candidate_appearance = candidate.get("/AP")
+                candidate_appearance = candidate_appearance.get_object() if hasattr(candidate_appearance, "get_object") else candidate_appearance
+                candidate_normal = candidate_appearance.get("/N") if candidate_appearance else None
+                candidate_normal = candidate_normal.get_object() if hasattr(candidate_normal, "get_object") else candidate_normal
+                candidate_on_values = [str(key) for key in candidate_normal.keys() if str(key) != "/Off"] if hasattr(candidate_normal, "keys") else []
+                candidate[NameObject("/AS")] = next((NameObject(value) for value in candidate_on_values if value == str(selected_state)), NameObject("/Off"))
 
 
 def _inherited_widget_value(widget, key: str):
@@ -305,69 +286,198 @@ def _inherited_widget_value(widget, key: str):
     return None
 
 
-def _flatten_checkbox_widgets(page) -> list[tuple[float, float, float, float, bool]]:
-    """Turn small native checkbox widgets into stable page graphics before export."""
+def _qualified_widget_name(widget) -> str:
+    parts = []
+    current = widget
+    visited = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        name = current.get("/T")
+        if name:
+            parts.append(str(name))
+        parent = current.get("/Parent")
+        current = parent.get_object() if parent is not None and hasattr(parent, "get_object") else parent
+    return ".".join(reversed(parts))
+
+
+def _field_identity(widget):
+    """Identify a logical field by its indirect field-tree object, not its display name."""
+    current = widget
+    named_field = widget
+    field = None
+    visited = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if current.get("/FT") is not None:
+            field = current
+            break
+        if current.get("/T") is not None:
+            named_field = current
+        parent = current.get("/Parent")
+        current = parent.get_object() if parent is not None and hasattr(parent, "get_object") else parent
+    if field is None:
+        field = named_field
+    reference = getattr(field, "indirect_reference", None)
+    if reference is not None:
+        return (id(reference.pdf), reference.idnum, reference.generation), field
+    return ("direct", id(field)), field
+
+
+def _apply_text_field_edits(writer, page, edits: Iterable[object]) -> None:
+    """Update AcroForm text values without removing their widgets."""
     annotations = page.get("/Annots")
     if not annotations:
-        return []
-    marks: list[tuple[float, float, float, float, bool]] = []
-    retained = ArrayObject()
+        return
+    parsed = []
+    for edit in edits:
+        if not isinstance(edit, dict) or "value" not in edit:
+            continue
+        rect = edit.get("rect")
+        try:
+            target_rect = tuple(float(value) for value in rect) if isinstance(rect, (list, tuple)) and len(rect) == 4 else None
+        except (TypeError, ValueError):
+            target_rect = None
+        parsed.append((target_rect, str(edit["value"])))
+    if not parsed:
+        return
+    fields: dict[str, str] = {}
     for reference in annotations:
         widget = reference.get_object()
-        if str(widget.get("/Subtype", "")) != "/Widget" or str(_inherited_widget_value(widget, "/FT") or "") != "/Btn":
-            retained.append(reference)
+        if str(widget.get("/Subtype", "")) != "/Widget" or str(_inherited_widget_value(widget, "/FT") or "") not in ("/Tx", "/Ch"):
             continue
-        flags = int(_inherited_widget_value(widget, "/Ff") or 0)
         rect = widget.get("/Rect")
-        if flags & (32768 | 65536) or not rect or len(rect) != 4:
-            retained.append(reference)
-            continue
-        x0, y0, x1, y1 = (float(value) for value in rect)
-        width = abs(x1 - x0)
-        height = abs(y1 - y0)
-        aspect = width / height if height else 0
-        if width <= 0 or height <= 0 or width > 26 or height > 26 or not .65 <= aspect <= 1.55:
-            retained.append(reference)
-            continue
-        appearance_state = widget.get("/AS")
-        field_value = _inherited_widget_value(widget, "/V")
-        checked = str(appearance_state or field_value or "/Off") != "/Off"
-        marks.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), checked))
-    if retained:
-        page[NameObject("/Annots")] = retained
-    elif NameObject("/Annots") in page:
-        del page[NameObject("/Annots")]
-    return marks
+        actual_rect = tuple(float(value) for value in rect) if rect and len(rect) == 4 else None
+        match = next((value for target, value in parsed if target and actual_rect and all(abs(a - b) <= .25 for a, b in zip(actual_rect, target))), None)
+        if match is not None:
+            name = _qualified_widget_name(widget)
+            if name:
+                fields[name] = match
+    if fields:
+        try:
+            writer.update_page_form_field_values(page, fields, auto_regenerate=None)
+        except Exception as exc:
+            raise ValueError(f"无法更新 PDF 表单文字：{exc}") from exc
 
 
-def _draw_flattened_checkboxes(writer, page, marks: Iterable[tuple[float, float, float, float, bool]]) -> None:
-    commands = []
-    for x0, y0, x1, y1, checked in marks:
-        width = x1 - x0
-        height = y1 - y0
-        border = max(.45, min(width, height) * .065)
-        commands.append(f"q 1 1 1 rg 0 0 0 RG {border:.3f} w {x0:.3f} {y0:.3f} {width:.3f} {height:.3f} re B Q")
-        if checked:
-            line = max(.8, min(width, height) * .12)
-            commands.append(
-                f"q 0 0 0 RG {line:.3f} w 1 J 1 j "
-                f"{x0 + width * .15:.3f} {y0 + height * .50:.3f} m "
-                f"{x0 + width * .40:.3f} {y0 + height * .23:.3f} l "
-                f"{x0 + width * .86:.3f} {y0 + height * .82:.3f} l S Q"
-            )
-    if not commands:
+def _selected_field_names(reader, page_indices: Iterable[int]) -> set[str]:
+    names = set()
+    for page_index in set(page_indices):
+        for reference in reader.pages[page_index].get("/Annots", []):
+            widget = reference.get_object()
+            if str(widget.get("/Subtype", "")) == "/Widget":
+                name = _qualified_widget_name(widget)
+                if name:
+                    names.add(name)
+    return names
+
+
+def _avoid_duplicate_form_names(readers, page_orders: list[list[int]]) -> None:
+    owners: dict[str, set[int]] = {}
+    for source_index, reader in enumerate(readers):
+        for name in _selected_field_names(reader, page_orders[source_index]):
+            owners.setdefault(name, set()).add(source_index)
+    colliding_sources = sorted({source_index for sources in owners.values() if len(sources) > 1 for source_index in sorted(sources)[1:]})
+    used_names = set(owners)
+    for source_index in colliding_sources:
+        prefix = f"Imported{source_index + 1}"
+        while any(f"{prefix}.{name}" in used_names for name in owners if source_index in owners[name]):
+            prefix += "_"
+        readers[source_index].add_form_topname(prefix)
+
+
+def _prepare_form_resource_names(readers) -> None:
+    """Namespace colliding AcroForm /DR names so imported fields keep their /DA fonts."""
+    occupied: dict[str, set[str]] = {}
+    for source_index, reader in enumerate(readers):
+        root = reader.trailer.get("/Root")
+        root = root.get_object() if root is not None and hasattr(root, "get_object") else root
+        acroform = root.get("/AcroForm") if root else None
+        acroform = acroform.get_object() if acroform is not None and hasattr(acroform, "get_object") else acroform
+        resources = acroform.get("/DR") if acroform else None
+        resources = resources.get_object() if resources is not None and hasattr(resources, "get_object") else resources
+        if not isinstance(resources, dict):
+            continue
+        default_appearance = acroform.get("/DA") if acroform else None
+        if source_index > 0 and default_appearance is not None:
+            for field_ref in acroform.get("/Fields", []):
+                field = field_ref.get_object() if hasattr(field_ref, "get_object") else field_ref
+                if field.get("/DA") is None:
+                    field[NameObject("/DA")] = TextStringObject(str(default_appearance))
+        renames: dict[str, dict[str, str]] = {}
+        for category, category_ref in resources.items():
+            category_dict = category_ref.get_object() if hasattr(category_ref, "get_object") else category_ref
+            if not isinstance(category_dict, dict):
+                continue
+            names = occupied.setdefault(str(category), set())
+            for resource_name in list(category_dict.keys()):
+                key = str(resource_name)
+                if key not in names:
+                    names.add(key)
+                    continue
+                replacement = f"/Imported{source_index + 1}_{key.lstrip('/')}"
+                while replacement in names:
+                    replacement = f"_{replacement.lstrip('/')}"
+                    replacement = f"/{replacement.lstrip('_')}"
+                names.add(replacement)
+                renames.setdefault(str(category), {})[key] = replacement
+                category_dict[NameObject(replacement)] = category_dict.pop(resource_name)
+
+        if not acroform:
+            continue
+
+        def rewrite_default_appearance(value):
+            text = str(value)
+            for category_renames in renames.values():
+                for old_name, new_name in category_renames.items():
+                    text = re.sub(rf"(?<!\S){re.escape(old_name)}(?=\s)", new_name, text)
+            return TextStringObject(text)
+
+        if renames and acroform.get("/DA") is not None:
+            acroform[NameObject("/DA")] = rewrite_default_appearance(acroform["/DA"])
+
+        def update_field(reference):
+            field = reference.get_object() if hasattr(reference, "get_object") else reference
+            if field.get("/DA") is not None:
+                field[NameObject("/DA")] = rewrite_default_appearance(field["/DA"])
+            for child in field.get("/Kids", []):
+                update_field(child)
+
+        for field in acroform.get("/Fields", []):
+            update_field(field)
+
+
+def _merge_form_resources(writer, readers) -> None:
+    """Copy all source AcroForm default resources into the output form dictionary."""
+    output_form = writer._root_object.get("/AcroForm")
+    output_form = output_form.get_object() if output_form is not None and hasattr(output_form, "get_object") else output_form
+    if output_form is None:
         return
-    content = DecodedStreamObject()
-    content.set_data(("\n".join(commands)).encode("ascii"))
-    content_reference = writer._add_object(content)
-    previous = page.get("/Contents")
-    if previous is None:
-        contents = ArrayObject()
-    else:
-        resolved = previous.get_object() if hasattr(previous, "get_object") else previous
-        contents = ArrayObject(resolved) if isinstance(resolved, ArrayObject) else ArrayObject([previous])
-    contents.append(content_reference)
-    page[NameObject("/Contents")] = contents
+    output_resources = output_form.get("/DR")
+    output_resources = output_resources.get_object() if output_resources is not None and hasattr(output_resources, "get_object") else output_resources
+    if not isinstance(output_resources, dict):
+        output_resources = DictionaryObject()
+        output_form[NameObject("/DR")] = output_resources
+    for reader in readers:
+        source_root = reader.trailer.get("/Root")
+        source_root = source_root.get_object() if source_root is not None and hasattr(source_root, "get_object") else source_root
+        source_form = source_root.get("/AcroForm") if source_root else None
+        source_form = source_form.get_object() if source_form is not None and hasattr(source_form, "get_object") else source_form
+        source_resources = source_form.get("/DR") if source_form else None
+        source_resources = source_resources.get_object() if source_resources is not None and hasattr(source_resources, "get_object") else source_resources
+        if not isinstance(source_resources, dict):
+            continue
+        for category, source_category_ref in source_resources.items():
+            source_category = source_category_ref.get_object() if hasattr(source_category_ref, "get_object") else source_category_ref
+            output_category_ref = output_resources.get(category)
+            output_category = output_category_ref.get_object() if output_category_ref is not None and hasattr(output_category_ref, "get_object") else output_category_ref
+            if not isinstance(output_category, dict):
+                output_category = DictionaryObject()
+                output_resources[NameObject(str(category))] = output_category
+            for name, resource in source_category.items():
+                if name not in output_category:
+                    output_category[name] = resource.clone(writer) if hasattr(resource, "clone") else copy.deepcopy(resource)
+        if source_form and source_form.get("/NeedAppearances"):
+            output_form[NameObject("/NeedAppearances")] = source_form["/NeedAppearances"]
 
 
 def save_validated_pdf(
@@ -413,12 +523,19 @@ def merge_pdfs(
 
     writer = PdfWriter()
     expected_pages = 0
+    readers = []
     for index, path in enumerate(paths, start=1):
         reader = open_pdf(path)
+        readers.append(reader)
         expected_pages += len(reader.pages)
-        writer.append(reader)
         if progress:
             progress(f"正在读取文件 {index}/{len(paths)}：{path.name}", int(index * 80 / len(paths)))
+
+    _avoid_duplicate_form_names(readers, [list(range(len(reader.pages))) for reader in readers])
+    _prepare_form_resource_names(readers)
+    for reader in readers:
+        writer.append(reader, import_outline=False)
+    _merge_form_resources(writer, readers)
 
     if progress:
         progress("正在检查合并结果…", 88)
@@ -429,9 +546,47 @@ def merge_pdfs(
     return data, expected_pages
 
 
-def assemble_workspace(payloads: Iterable[bytes], page_specs: list[dict]) -> tuple[bytes, int]:
+def _flatten_writer_forms(writer) -> None:
+    fields = writer.get_fields() or {}
+    if any(str(field.get("/FT", "")) == "/Sig" for field in fields.values()):
+        raise ValueError("检测到数字签名字段。为保留签名字段，请使用交互表单模式导出。")
+    values: dict[str, object] = {}
+    for name, field in fields.items():
+        field_type = str(field.get("/FT", ""))
+        value = field.get("/V", field.get("/DV"))
+        if field_type == "/Btn":
+            values[name] = str(value or "/Off")
+        elif field_type in ("/Tx", "/Ch"):
+            values[name] = str(value or "")
+        elif value is not None:
+            values[name] = str(value)
+    if values:
+        writer.update_page_form_field_values(None, values, auto_regenerate=None, flatten=True)
+    for page in writer.pages:
+        annotations = page.get("/Annots")
+        if not annotations:
+            continue
+        retained = ArrayObject(
+            reference for reference in annotations
+            if str(reference.get_object().get("/Subtype", "")) != "/Widget"
+        )
+        if retained:
+            page[NameObject("/Annots")] = retained
+        elif NameObject("/Annots") in page:
+            del page[NameObject("/Annots")]
+    if NameObject("/AcroForm") in writer._root_object:
+        del writer._root_object[NameObject("/AcroForm")]
+
+
+def assemble_workspace(
+    payloads: Iterable[bytes],
+    page_specs: list[dict],
+    form_mode: str = "preserve",
+) -> tuple[bytes, int]:
     """Compile an ordered workspace of source PDF pages into one validated PDF."""
     _require_pypdf()
+    if form_mode not in ("preserve", "flatten"):
+        raise ValueError("表单导出模式无效。")
     sources = [
         _unlock_pdf_reader(PdfReader(BytesIO(payload), strict=True), f"来源 PDF {index + 1}")
         for index, payload in enumerate(payloads)
@@ -441,24 +596,30 @@ def assemble_workspace(payloads: Iterable[bytes], page_specs: list[dict]) -> tup
     if not page_specs:
         raise ValueError("工作区至少需要一页。")
 
+    page_orders: list[list[int]] = [[] for _ in sources]
+    for spec in page_specs:
+        source_index = int(spec["sourceIndex"])
+        page_index = int(spec["pageIndex"])
+        if source_index < 0 or source_index >= len(sources):
+            raise ValueError("页面引用的来源文件无效。")
+        if page_index < 0 or page_index >= len(sources[source_index].pages):
+            raise ValueError("页面引用的来源页码超出范围。")
+        page_orders[source_index].append(page_index)
+    _avoid_duplicate_form_names(sources, page_orders)
+    _prepare_form_resource_names(sources)
+
     writer = PdfWriter()
     for spec in page_specs:
         source_index = int(spec["sourceIndex"])
         page_index = int(spec["pageIndex"])
         rotation = int(spec.get("rotation", 0)) % 360
-        if source_index < 0 or source_index >= len(sources):
-            raise ValueError("页面引用的来源文件无效。")
         source = sources[source_index]
-        if page_index < 0 or page_index >= len(source.pages):
-            raise ValueError("页面引用的来源页码超出范围。")
         if rotation not in (0, 90, 180, 270):
             raise ValueError("页面旋转角度只能是 0、90、180 或 270 度。")
-        page = copy.copy(source.pages[page_index])
-        _apply_checkbox_edits(page, spec.get("checkboxEdits", []))
-        _remove_edited_widgets(page, spec.get("widgetEdits", []))
-        flattened_checkboxes = _flatten_checkbox_widgets(page)
-        output_page = writer.add_page(page)
-        _draw_flattened_checkboxes(writer, output_page, flattened_checkboxes)
+        writer.append(source, pages=[page_index], import_outline=False)
+        output_page = writer.pages[-1]
+        _apply_text_field_edits(writer, output_page, spec.get("widgetEdits", []))
+        _apply_checkbox_edits(writer, output_page, spec.get("checkboxEdits", []))
         if rotation:
             output_page.rotate(rotation)
         if output_page.rotation:
@@ -470,7 +631,10 @@ def assemble_workspace(payloads: Iterable[bytes], page_specs: list[dict]) -> tup
             except Exception as exc:
                 raise ValueError(f"第 {len(writer.pages)} 页的文字或签名图层无效：{exc}") from exc
 
+    _merge_form_resources(writer, sources)
     _copy_metadata(writer, sources[0])
+    if form_mode == "flatten":
+        _flatten_writer_forms(writer)
     data = _to_bytes(writer)
     validate_pdf_bytes(data, len(page_specs))
     return data, len(page_specs)
@@ -536,31 +700,42 @@ def replace_selected_pages(
     targets = parse_page_selection(target_expression, total_original)
     if not targets:
         raise ValueError("至少选择一个原 PDF 目标页。")
-    replacements = []
+    readers = [original]
+    replacement_orders: list[list[int]] = [[]]
     for source_path, source_expression in replacement_sources:
         source = open_pdf(source_path)
         source_pages = parse_page_selection(source_expression, len(source.pages))
-        replacements.extend(source.pages[index] for index in source_pages)
+        readers.append(source)
+        replacement_orders.append(source_pages)
         if progress:
             progress(f"已读取替换来源：{Path(source_path).name}", 8)
-    replacement_count = len(replacements)
+    replacement_count = sum(len(indices) for indices in replacement_orders[1:])
     if replacement_count == 0:
         raise ValueError("替换用 PDF 没有页面。")
 
-    writer = PdfWriter()
     insertion_index = min(targets)
     target_set = set(targets)
+    ordered_pages: list[tuple[int, int]] = []
     for index, page in enumerate(original.pages):
         if index == insertion_index:
-            for replacement_page in replacements:
-                writer.add_page(replacement_page)
+            for source_index, page_indices in enumerate(replacement_orders[1:], start=1):
+                ordered_pages.extend((source_index, page_index) for page_index in page_indices)
         if index not in target_set:
-            writer.add_page(page)
+            ordered_pages.append((0, index))
         if progress and (index == total_original - 1 or index % 25 == 0):
             progress(
                 f"正在处理原 PDF 第 {index + 1}/{total_original} 页…",
                 10 + int((index + 1) * 75 / total_original),
             )
+    page_orders: list[list[int]] = [[] for _ in readers]
+    for source_index, page_index in ordered_pages:
+        page_orders[source_index].append(page_index)
+    _avoid_duplicate_form_names(readers, page_orders)
+    _prepare_form_resource_names(readers)
+    writer = PdfWriter()
+    for source_index, page_index in ordered_pages:
+        writer.append(readers[source_index], pages=[page_index], import_outline=False)
+    _merge_form_resources(writer, readers)
     _copy_metadata(writer, original)
     expected_pages = total_original - len(target_set) + replacement_count
     if progress:
@@ -596,13 +771,17 @@ def rotate_pdf_pages(
         rotations = {index: degrees for index in selected}
     if not selected:
         raise ValueError("请至少选择一个要旋转的页面。")
+    _avoid_duplicate_form_names([reader], [list(range(page_count))])
+    _prepare_form_resource_names([reader])
     writer = PdfWriter()
-    for index, page in enumerate(reader.pages):
+    for index in range(page_count):
+        writer.append(reader, pages=[index], import_outline=False)
+        page = writer.pages[-1]
         if index in rotations:
             page.rotate(rotations[index])
-        writer.add_page(page)
         if progress and (index == page_count - 1 or index % 25 == 0):
             progress(f"正在旋转第 {index + 1}/{page_count} 页…", 10 + int((index + 1) * 75 / page_count))
+    _merge_form_resources(writer, [reader])
     _copy_metadata(writer, reader)
     if progress:
         progress("正在检查旋转结果…", 88)

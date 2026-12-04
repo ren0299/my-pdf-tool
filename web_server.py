@@ -146,7 +146,11 @@ async def convert_import_file(file: UploadFile = File(...)):
 
 
 @app.post("/api/workspace/compile")
-async def compile_workspace(files: list[UploadFile] = File(...), pages: str = Form(...)):
+async def compile_workspace(
+    files: list[UploadFile] = File(...),
+    pages: str = Form(...),
+    formMode: str = Form("preserve"),
+):
     try:
         payloads = []
         for file in files:
@@ -155,7 +159,7 @@ async def compile_workspace(files: list[UploadFile] = File(...), pages: str = Fo
         page_specs = json.loads(pages)
         if not isinstance(page_specs, list):
             raise ValueError("工作区页面列表无效。")
-        data, _ = await run_in_threadpool(assemble_workspace, payloads, page_specs)
+        data, _ = await run_in_threadpool(assemble_workspace, payloads, page_specs, formMode)
         return _response(data, "pdf-workspace.pdf")
     except Exception as exc:
         raise _handle_pdf_error(exc) from exc
